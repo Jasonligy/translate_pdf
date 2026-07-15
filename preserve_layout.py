@@ -5,17 +5,19 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import html
 import json
 import math
 import re
+from collections import Counter
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 import numpy as np
 import pymupdf as fitz
 
 
-LAYOUT_SCHEMA_VERSION = 3
+LAYOUT_SCHEMA_VERSION = 4
 PAGE_NUMBER_RE = re.compile(r"^(?:[-\s]*)?(?:\d{1,4}|[ivxlcdmIVXLCDM]{1,12})(?:[-\s]*)?$")
 WORD_RE = re.compile(r"[A-Za-z]+(?:['-][A-Za-z]+)?")
 HEADING_RE = re.compile(
@@ -25,6 +27,15 @@ HEADING_RE = re.compile(
 SENTENCE_END_RE = re.compile(r"[.!?。！？][\"'’”»\])}]*$")
 WHITESPACE_RE = re.compile(r"\s+")
 TOC_LINE_PAGE_RE = re.compile(r"(?:^|\s)(\d{1,4}|[ivxlcdmIVXLCDM]{1,12})\s*$")
+REFERENCE_HEADING_RE = re.compile(
+    r"^(?:selected\s+)?(?:bibliography|references)(?::|\b)", re.IGNORECASE
+)
+INDEX_HEADING_RE = re.compile(
+    r"^(?:(?:\d{1,4}\s+)?index|index(?:\s+\d{1,4})?)$", re.IGNORECASE
+)
+REFERENCE_ENTRY_RE = re.compile(r"^\s*[-*•]\s+")
+FOOTNOTE_START_RE = re.compile(r"^\s*(\d{1,3})\s+")
+URL_RE = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
 CJK_FONT_CANDIDATES = [
     Path("/System/Library/Fonts/Hiragino Sans GB.ttc"),
     Path("/System/Library/Fonts/STHeiti Medium.ttc"),
@@ -54,6 +65,24 @@ def estimate_tokens(text: str) -> int:
 
 
 @dataclasses.dataclass
+class LayoutSpan:
+    text: str
+    bbox: tuple[float, float, float, float]
+    origin: tuple[float, float]
+    font_name: str
+    font_size: float
+    color: int
+    flags: int
+
+    @classmethod
+    def from_dict(cls, value: dict[str, Any]) -> "LayoutSpan":
+        value = dict(value)
+        value["bbox"] = tuple(float(item) for item in value["bbox"])
+        value["origin"] = tuple(float(item) for item in value.get("origin", (0, 0)))
+        return cls(**value)
+
+
+@dataclasses.dataclass
 class LayoutFrame:
     id: str
     page: int
@@ -70,6 +99,7 @@ class LayoutFrame:
     role: str
     translatable: bool
     image_overlap: float
+    spans: list[LayoutSpan] = dataclasses.field(default_factory=list)
 
     @classmethod
     def from_dict(cls, value: dict[str, Any]) -> "LayoutFrame":
@@ -78,6 +108,7 @@ class LayoutFrame:
         value["line_bboxes"] = [
             tuple(float(item) for item in bbox) for bbox in value.get("line_bboxes", [])
         ]
+        value["spans"] = [LayoutSpan.from_dict(item) for item in value.get("spans", [])]
         return cls(**value)
 
 
@@ -138,6 +169,19 @@ class SemanticUnit:
 class TranslationBatch:
     index: int
     unit_ids: list[str]
+    word_count: int
+    char_count: int
+
+
+@dataclasses.dataclass
+class CitationGroup:
+    id: str
+    role: str
+    page: int
+    frame_ids: list[str]
+    member_unit_ids: list[str]
+    source_text: str
+    source_sha256: str
     word_count: int
     char_count: int
 
@@ -256,8 +300,96 @@ def _classify_role(
     return "body"
 
 
+def _near_image(
+    bbox: tuple[float, float, float, float],
+    image_rects: list[tuple[float, float, float, float]],
+    tolerance: float,
+) -> bool:
+    for image in image_rects:
+        horizontal_overlap = max(0.0, min(bbox[2], image[2]) - max(bbox[0], image[0]))
+        minimum_width = max(1.0, min(bbox[2] - bbox[0], image[2] - image[0]))
+        if horizontal_overlap / minimum_width < 0.25:
+            continue
+        vertical_gap = max(0.0, max(image[1] - bbox[3], bbox[1] - image[3]))
+        if vertical_gap <= tolerance:
+            return True
+    return False
+
+
+def _refine_page_roles(
+    frames: list[LayoutFrame],
+    page_height: float,
+    median_font_size: float,
+    image_rects: list[tuple[float, float, float, float]],
+    reference_section_active: bool,
+) -> bool:
+    def is_reference_section_heading(frame: LayoutFrame) -> bool:
+        text = frame.text.strip()
+        return bool(
+            REFERENCE_HEADING_RE.match(text)
+            and len(text) <= 180
+            and not TOC_LINE_PAGE_RE.search(text)
+            and "..." not in text
+        )
+
+    has_reference_heading = any(is_reference_section_heading(frame) for frame in frames)
+    reference_section_active = reference_section_active or has_reference_heading
+    footnote_started = False
+    for frame in sorted(frames, key=lambda item: (item.bbox[1], item.bbox[0])):
+        if is_reference_section_heading(frame):
+            frame.role = "heading"
+            continue
+        if frame.role != "body":
+            continue
+        if reference_section_active:
+            frame.role = "reference"
+            continue
+        small_bottom_text = frame.bbox[1] >= page_height * 0.56 and (
+            frame.font_size <= median_font_size * 0.86
+            or bool(citation_markers(frame))
+        )
+        if small_bottom_text and (FOOTNOTE_START_RE.match(frame.text) or footnote_started):
+            frame.role = "footnote"
+            footnote_started = True
+            continue
+        if (
+            len(frame.text) <= 360
+            and frame.font_size <= median_font_size * 0.98
+            and _near_image(frame.bbox, image_rects, max(12.0, frame.font_size * 3.0))
+        ):
+            frame.role = "caption"
+    return reference_section_active
+
+
+def citation_markers(frame: LayoutFrame) -> list[str]:
+    markers: list[str] = []
+    for span in frame.spans:
+        marker = span.text.strip()
+        if not re.fullmatch(r"\d{1,3}", marker):
+            continue
+        if span.font_size > frame.font_size * 0.82:
+            continue
+        same_line = [
+            candidate
+            for candidate in frame.spans
+            if candidate is not span
+            and candidate.font_size >= frame.font_size * 0.88
+            and min(candidate.bbox[3], span.bbox[3])
+            > max(candidate.bbox[1], span.bbox[1])
+        ]
+        if not same_line:
+            continue
+        normal_baseline = max(candidate.origin[1] for candidate in same_line)
+        if span.origin[1] > normal_baseline - max(1.0, frame.font_size * 0.14):
+            continue
+        if marker not in markers:
+            markers.append(marker)
+    return markers
+
+
 def extract_layout(pdf_path: Path) -> LayoutDocument:
     pages: list[LayoutPage] = []
+    reference_section_active = False
     with fitz.open(pdf_path) as document:
         for page_index, page in enumerate(document):
             page_number = page_index + 1
@@ -293,8 +425,7 @@ def extract_layout(pdf_path: Path) -> LayoutDocument:
 
                 bbox = tuple(float(value) for value in block["bbox"])
                 dominant = max(spans, key=lambda span: len(str(span.get("text") or "").strip()))
-                sizes = [float(span.get("size") or median_size) for span in spans]
-                font_size = float(np.median(sizes)) if sizes else median_size
+                font_size = float(dominant.get("size") or median_size)
                 overlap = max((_intersection_ratio(bbox, image) for image in image_rects), default=0.0)
                 role = _classify_role(text, bbox, page.rect.height, font_size, median_size)
                 translatable = role != "page_number" and bool(re.search(r"[A-Za-z]", text))
@@ -316,8 +447,33 @@ def extract_layout(pdf_path: Path) -> LayoutDocument:
                         role=role,
                         translatable=translatable,
                         image_overlap=round(overlap, 4),
+                        spans=[
+                            LayoutSpan(
+                                text=str(span.get("text") or ""),
+                                bbox=tuple(
+                                    float(value)
+                                    for value in span.get("bbox", block["bbox"])
+                                ),
+                                origin=tuple(
+                                    float(value) for value in span.get("origin", (0, 0))
+                                ),
+                                font_name=str(span.get("font") or ""),
+                                font_size=round(float(span.get("size") or median_size), 3),
+                                color=int(span.get("color") or 0),
+                                flags=int(span.get("flags") or 0),
+                            )
+                            for span in spans
+                        ],
                     )
                 )
+
+            reference_section_active = _refine_page_roles(
+                frames,
+                float(page.rect.height),
+                median_size,
+                image_rects,
+                reference_section_active,
+            )
 
             pages.append(
                 LayoutPage(
@@ -355,7 +511,9 @@ def _body_frames(page: LayoutPage) -> list[LayoutFrame]:
     return [
         frame
         for frame in page.frames
-        if frame.translatable and frame.role == "body" and frame.image_overlap < 0.2
+        if frame.translatable
+        and frame.role in {"body", "footnote", "reference", "caption"}
+        and frame.image_overlap < 0.2
     ]
 
 
@@ -460,6 +618,55 @@ def build_semantic_units(layout: LayoutDocument) -> list[SemanticUnit]:
             )
         )
     return units
+
+
+def build_citation_groups(
+    layout: LayoutDocument, units: list[SemanticUnit]
+) -> list[CitationGroup]:
+    unit_for_frame = {
+        frame_id: unit.id for unit in units for frame_id in unit.frame_ids
+    }
+    groups: list[CitationGroup] = []
+    index_section_active = False
+    for page in layout.pages:
+        if any(
+            INDEX_HEADING_RE.match(WHITESPACE_RE.sub(" ", frame.text).strip())
+            for frame in page.frames
+        ):
+            index_section_active = True
+        if index_section_active:
+            continue
+        for role in ("footnote", "reference"):
+            frames = [
+                frame
+                for frame in page.frames
+                if frame.translatable and frame.role == role
+            ]
+            if not frames:
+                continue
+            frames.sort(key=lambda item: (item.bbox[1], item.bbox[0]))
+            source = "\n".join(frame.text.strip() for frame in frames if frame.text.strip())
+            member_unit_ids = list(
+                dict.fromkeys(
+                    unit_for_frame[frame.id]
+                    for frame in frames
+                    if frame.id in unit_for_frame
+                )
+            )
+            groups.append(
+                CitationGroup(
+                    id=f"c{page.number:04d}-{role}",
+                    role=role,
+                    page=page.number,
+                    frame_ids=[frame.id for frame in frames],
+                    member_unit_ids=member_unit_ids,
+                    source_text=source,
+                    source_sha256=sha256_text(source),
+                    word_count=count_words(source),
+                    char_count=len(source),
+                )
+            )
+    return groups
 
 
 def build_translation_batches(
@@ -574,6 +781,20 @@ def save_layout_artifacts(
         )
 
 
+def save_citation_artifacts(out_dir: Path, groups: list[CitationGroup]) -> None:
+    citation_dir = out_dir / "layout" / "citations"
+    (citation_dir / "translations").mkdir(parents=True, exist_ok=True)
+    (citation_dir / "groups.json").write_text(
+        json.dumps(
+            [dataclasses.asdict(group) for group in groups],
+            ensure_ascii=False,
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+
 def source_markdown(layout: LayoutDocument) -> str:
     parts: list[str] = []
     for page in layout.pages:
@@ -615,11 +836,14 @@ def resolve_cjk_font(font_path: Path | None) -> Path:
     )
 
 
-def _fitz_alignment(name: str) -> int:
-    # Translated CJK text is deliberately left-aligned. Source-PDF bounding boxes
-    # are often centered around a page even when their individual rows are not,
-    # which previously caused TOC entries and body paragraphs to be centered.
-    _ = name
+def _fitz_alignment(name: str, role: str = "body") -> int:
+    if role in {"heading", "header", "footer", "caption"}:
+        if name == "center":
+            return fitz.TEXT_ALIGN_CENTER
+        if name == "right":
+            return fitz.TEXT_ALIGN_RIGHT
+        if name == "justify":
+            return fitz.TEXT_ALIGN_JUSTIFY
     return fitz.TEXT_ALIGN_LEFT
 
 
@@ -661,7 +885,14 @@ def _background_sample(page: fitz.Page, frame: LayoutFrame) -> dict[str, Any]:
     )
     pixmap = page.get_pixmap(matrix=fitz.Matrix(1.5, 1.5), clip=clip, alpha=False)
     if pixmap.width < 3 or pixmap.height < 3:
-        return {"color": (1.0, 1.0, 1.0), "complex": False, "variation": 0.0}
+        return {
+            "color": (1.0, 1.0, 1.0),
+            "complex": bool(frame.image_overlap > 0.01),
+            "complex_reason": "image_overlap" if frame.image_overlap > 0.01 else None,
+            "variation": 0.0,
+            "legacy_complex": bool(frame.image_overlap > 0.01),
+            "ink_fraction": 0.0,
+        }
     pixels = np.frombuffer(pixmap.samples, dtype=np.uint8).reshape(
         pixmap.height, pixmap.width, pixmap.n
     )[:, :, :3]
@@ -675,14 +906,49 @@ def _background_sample(page: fitz.Page, frame: LayoutFrame) -> dict[str, Any]:
         ],
         axis=0,
     )
-    median = np.median(border_pixels, axis=0)
-    deviations = np.abs(border_pixels.astype(np.float32) - median)
-    variation = float(np.percentile(deviations, 75))
+    initial_median = np.median(border_pixels, axis=0)
+    initial_deviations = np.abs(border_pixels.astype(np.float32) - initial_median)
+    legacy_variation = float(np.percentile(initial_deviations, 75))
+
+    text_color = np.array(_rgb_from_pdf_color(frame.color), dtype=np.float32) * 255.0
+    distance_to_text = np.max(
+        np.abs(border_pixels.astype(np.float32) - text_color), axis=1
+    )
+    luminance = border_pixels.astype(np.float32).mean(axis=1)
+    background_luminance = float(initial_median.mean())
+    likely_ink = (distance_to_text <= 42.0) | (
+        luminance <= max(42.0, background_luminance - 58.0)
+    )
+    non_ink = border_pixels[~likely_ink]
+    if len(non_ink) < max(24, len(border_pixels) // 10):
+        non_ink = border_pixels
+        likely_ink = np.zeros(len(border_pixels), dtype=bool)
+
+    median = np.median(non_ink, axis=0)
+    non_ink_deviation = np.max(
+        np.abs(non_ink.astype(np.float32) - median), axis=1
+    )
+    variation = float(np.percentile(non_ink_deviation, 90))
+    varying_fraction = float(np.mean(non_ink_deviation > 28.0))
+    plain_page_with_dense_ink = (
+        float(np.min(median)) >= 245.0 and float(np.mean(likely_ink)) >= 0.10
+    )
+    textured = (
+        variation > 24.0
+        and varying_fraction > 0.12
+        and not plain_page_with_dense_ink
+    )
+    image_overlap = frame.image_overlap > 0.01
     color = tuple(float(value / 255.0) for value in median)
     return {
         "color": color,
-        "complex": variation > 18.0 or frame.image_overlap > 0.01,
+        "complex": image_overlap or textured,
+        "complex_reason": (
+            "image_overlap" if image_overlap else ("textured_background" if textured else None)
+        ),
         "variation": round(variation, 3),
+        "legacy_complex": legacy_variation > 18.0 or image_overlap,
+        "ink_fraction": round(float(np.mean(likely_ink)), 4),
     }
 
 
@@ -705,7 +971,7 @@ def _trial_textbox(
         fontsize=font_size,
         lineheight=line_height,
         color=_rgb_from_pdf_color(frame.color),
-        align=_fitz_alignment(frame.alignment),
+        align=_fitz_alignment(frame.alignment, frame.role),
         rotate=frame.rotation,
     )
 
@@ -736,7 +1002,7 @@ def _maximum_fitting_prefix(
         return 0
     if _trial_textbox(
         page, rect, text, frame, font_size, font_name, font_file, line_height
-    ) >= -0.05:
+    ) >= 0.0:
         return len(text)
     low = 0
     high = len(text)
@@ -745,7 +1011,7 @@ def _maximum_fitting_prefix(
         candidate = text[:midpoint].rstrip()
         if candidate and _trial_textbox(
             page, rect, candidate, frame, font_size, font_name, font_file, line_height
-        ) >= -0.05:
+        ) >= 0.0:
             low = midpoint
         else:
             high = midpoint
@@ -821,7 +1087,13 @@ def _toc_pages(layout: LayoutDocument) -> set[int]:
             frame.text.strip().upper() in {"CONTENTS", "TABLE OF CONTENTS"}
             for frame in page.frames
         )
-        if has_contents_heading or numbered_rows >= 3:
+        has_index_heading = any(
+            INDEX_HEADING_RE.match(WHITESPACE_RE.sub(" ", frame.text).strip())
+            for frame in page.frames
+        )
+        if has_index_heading:
+            continue
+        if has_contents_heading or (page.number <= 20 and numbered_rows >= 3):
             result.add(page.number)
     return result
 
@@ -1021,6 +1293,346 @@ def _fit_linked_frames(
     return best_segments, low, ""
 
 
+def _replace_citation_markers(
+    text: str, markers: list[str], replacement: Callable[[str], str]
+) -> str:
+    result = text
+    for index, marker in enumerate(markers):
+        matches = list(re.finditer(rf"(?<!\d){re.escape(marker)}(?!\d)", result))
+        sentinel = f"\ue000{index}\ue001"
+        if matches:
+            match = matches[-1]
+            result = result[: match.start()] + sentinel + result[match.end() :]
+        else:
+            result = result.rstrip() + sentinel
+        result = result.replace(sentinel, replacement(marker), 1)
+    return result
+
+
+def _citation_html(text: str, markers: list[str]) -> str:
+    sentinels: dict[str, str] = {}
+
+    def marker_html(marker: str) -> str:
+        sentinel = f"CITATIONMARKER{len(sentinels):04d}TOKEN"
+        sentinels[sentinel] = f"<sup>{html.escape(marker)}</sup>"
+        return sentinel
+
+    marked = _replace_citation_markers(text, markers, marker_html)
+    escaped = html.escape(marked).replace("\n", "<br/>")
+    for sentinel, replacement in sentinels.items():
+        escaped = escaped.replace(sentinel, replacement)
+    return escaped
+
+
+SUPERSCRIPT_TRANSLATION = str.maketrans("0123456789", "⁰¹²³⁴⁵⁶⁷⁸⁹")
+
+
+def citation_superscript_text(text: str, markers: list[str]) -> str:
+    return _replace_citation_markers(
+        text, markers, lambda marker: marker.translate(SUPERSCRIPT_TRANSLATION)
+    )
+
+
+def _assign_citation_markers(
+    segments: list[dict[str, Any]], markers: list[str]
+) -> None:
+    nonempty = [segment for segment in segments if segment.get("text")]
+    if not nonempty:
+        return
+    for marker in markers:
+        matching = [
+            segment
+            for segment in nonempty
+            if re.search(rf"(?<!\d){re.escape(marker)}(?!\d)", segment["text"])
+        ]
+        target = matching[-1] if matching else nonempty[-1]
+        target.setdefault("citation_markers", []).append(marker)
+
+
+def _preflight_rich_segment(
+    page_rect: fitz.Rect,
+    frame: LayoutFrame,
+    segment: dict[str, Any],
+    font_file: str,
+    line_height: float,
+    minimum_font_size: float,
+) -> bool:
+    markers = [str(item) for item in segment.get("citation_markers", [])]
+    if not markers or frame.rotation != 0:
+        return True
+    alignment = (
+        frame.alignment
+        if frame.role in {"heading", "header", "footer", "caption"}
+        else "left"
+    )
+    css, archive = _html_css(
+        font_file,
+        float(segment["font_size"]),
+        line_height,
+        frame.color,
+        alignment=alignment,
+    )
+    scale_low = min(
+        1.0,
+        minimum_font_size / max(float(segment["font_size"]), 0.1),
+    )
+    scratch = fitz.open()
+    try:
+        scratch_page = scratch.new_page(width=page_rect.width, height=page_rect.height)
+        spare_height, scale = scratch_page.insert_htmlbox(
+            fitz.Rect(segment["rect"]),
+            _citation_html(segment["text"], markers),
+            css=css,
+            archive=archive,
+            scale_low=scale_low,
+        )
+    finally:
+        scratch.close()
+    if spare_height < 0.0 or scale < scale_low - 0.001:
+        return False
+    segment["rich_scale_low"] = scale_low
+    segment["rich_scale"] = scale
+    segment["effective_font_size"] = float(segment["font_size"]) * scale
+    return True
+
+
+def _css_color(color: int) -> str:
+    return f"#{int(color) & 0xFFFFFF:06x}"
+
+
+def _html_css(
+    font_file: str,
+    font_size: float,
+    line_height: float,
+    color: int,
+    alignment: str = "left",
+) -> tuple[str, fitz.Archive]:
+    path = Path(font_file)
+    archive = fitz.Archive(str(path.parent))
+    css = (
+        f'@font-face {{font-family: layout; src: url("{path.name}");}} '
+        f"body {{font-family: layout; font-size: {font_size:.4f}pt; "
+        f"line-height: {line_height:.4f}; color: {_css_color(color)}; "
+        f"text-align: {alignment}; margin: 0; padding: 0;}} "
+        "p {margin: 0; padding: 0;} "
+        "sup {font-size: 65%; vertical-align: super;} "
+        ".reference {margin: 0 0 1.2pt 9pt; text-indent: -9pt;} "
+        ".footnote {margin: 0 0 1pt 8pt; text-indent: -8pt;} "
+        ".subheading {text-align: center; margin: 3pt 0 2pt 0;}"
+    )
+    return css, archive
+
+
+def _citation_group_html(text: str, role: str) -> str:
+    paragraphs: list[str] = []
+    raw_lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not raw_lines:
+        raw_lines = [text.strip()]
+    for line in raw_lines:
+        if role == "reference" and re.match(r"^[A-Za-z]\.?\s+", line) and len(line) < 90:
+            paragraphs.append(f'<p class="subheading">{html.escape(line)}</p>')
+            continue
+        leading_note = FOOTNOTE_START_RE.match(line) if role == "footnote" else None
+        if leading_note:
+            marker = leading_note.group(1)
+            body = line[leading_note.end() :].strip()
+            paragraphs.append(
+                f'<p class="footnote"><sup>{html.escape(marker)}</sup> '
+                f"{html.escape(body)}</p>"
+            )
+            continue
+        css_class = "reference" if role == "reference" else "footnote"
+        paragraphs.append(f'<p class="{css_class}">{html.escape(line)}</p>')
+    return "".join(paragraphs)
+
+
+def _mixed_running_header(
+    frame: LayoutFrame, page_width: float, page_height: float
+) -> dict[str, Any] | None:
+    """Return separately positioned heading / page-number spans from a merged block."""
+    if frame.bbox[1] > page_height * 0.15 or len(frame.spans) < 2:
+        return None
+    number_spans = [
+        span for span in frame.spans if PAGE_NUMBER_RE.fullmatch(span.text.strip())
+    ]
+    heading_spans = [
+        span
+        for span in frame.spans
+        if not PAGE_NUMBER_RE.fullmatch(span.text.strip()) and span.text.strip()
+    ]
+    if len(number_spans) != 1 or len(heading_spans) != 1:
+        return None
+    number_span = number_spans[0]
+    heading_span = heading_spans[0]
+    heading_text = heading_span.text.strip()
+    if not (
+        REFERENCE_HEADING_RE.match(heading_text)
+        or INDEX_HEADING_RE.match(heading_text)
+    ):
+        return None
+    if abs(number_span.origin[1] - heading_span.origin[1]) > max(
+        1.5, frame.font_size * 0.2
+    ):
+        return None
+    heading_center = (heading_span.bbox[0] + heading_span.bbox[2]) / 2
+    if abs(heading_center - page_width / 2) > page_width * 0.12:
+        return None
+    return {
+        "number_span": number_span,
+        "heading_span": heading_span,
+        "heading_text": heading_text,
+        "key": WHITESPACE_RE.sub(" ", heading_text).strip().casefold(),
+    }
+
+
+def _running_heading_translation(
+    translation: str, page_number: str
+) -> str | None:
+    first_line = next(
+        (line.strip() for line in translation.splitlines() if line.strip()), ""
+    )
+    if not first_line or REFERENCE_ENTRY_RE.match(first_line):
+        return None
+    candidate = re.sub(
+        rf"(?<!\d){re.escape(page_number)}(?!\d)", " ", first_line
+    )
+    candidate = WHITESPACE_RE.sub(" ", candidate).strip(" .,:;|–—-")
+    if not candidate or len(candidate) > 80:
+        return None
+    if URL_RE.search(candidate) or re.search(r"\b(?:18|19|20)\d{2}\b", candidate):
+        return None
+    return candidate
+
+
+def _fit_running_header(
+    document: fitz.Document,
+    frame: LayoutFrame,
+    header: dict[str, Any],
+    heading_translation: str,
+    min_font_size: float,
+    min_font_ratio: float,
+    font_name: str,
+    font_file: str | None,
+    line_height: float,
+) -> list[dict[str, Any]] | None:
+    specs = [
+        (header["number_span"], header["number_span"].text.strip(), "page_number", "left"),
+        (header["heading_span"], heading_translation, "heading", "center"),
+    ]
+    planned: list[dict[str, Any]] = []
+    for span, text, role, alignment in specs:
+        virtual_frame = dataclasses.replace(
+            frame,
+            bbox=span.bbox,
+            text=text,
+            lines=[text],
+            line_bboxes=[span.bbox],
+            font_name=span.font_name,
+            font_size=span.font_size,
+            color=span.color,
+            flags=span.flags,
+            alignment=alignment,
+            role=role,
+            spans=[span],
+        )
+        segments, _, remaining = _fit_linked_frames(
+            document,
+            [virtual_frame],
+            text,
+            min_font_size,
+            min_font_ratio,
+            font_name,
+            font_file,
+            line_height,
+        )
+        if remaining:
+            if role != "heading" or text == header["heading_text"]:
+                return None
+            virtual_frame = dataclasses.replace(
+                virtual_frame,
+                text=header["heading_text"],
+                lines=[header["heading_text"]],
+            )
+            segments, _, remaining = _fit_linked_frames(
+                document,
+                [virtual_frame],
+                header["heading_text"],
+                min_font_size,
+                min_font_ratio,
+                font_name,
+                font_file,
+                line_height,
+            )
+            if remaining:
+                return None
+        planned.extend({"frame": virtual_frame, "segment": segment} for segment in segments)
+    return planned
+
+
+def _fit_citation_group(
+    page_rect: fitz.Rect,
+    frames: list[LayoutFrame],
+    translation: str,
+    font_file: str,
+    min_font_size: float,
+    min_font_ratio: float,
+    line_height: float,
+) -> dict[str, Any] | None:
+    rect = fitz.Rect(_union_bboxes([frame.bbox for frame in frames]))
+    rect = _clip_rect(rect, page_rect)
+    source_size = float(np.median([frame.font_size for frame in frames]))
+    base_font_size = max(min_font_size, source_size * 0.96)
+    floor = max(min_font_size, source_size * min_font_ratio)
+    scale_low = min(1.0, floor / max(base_font_size, 0.1))
+    color = max(
+        (frame.color for frame in frames),
+        key=lambda value: sum(frame.color == value for frame in frames),
+    )
+    css, archive = _html_css(
+        font_file, base_font_size, line_height, color, alignment="left"
+    )
+    content = _citation_group_html(translation, frames[0].role)
+    scratch = fitz.open()
+    try:
+        scratch_page = scratch.new_page(width=page_rect.width, height=page_rect.height)
+        spare_height, scale = scratch_page.insert_htmlbox(
+            rect,
+            content,
+            css=css,
+            archive=archive,
+            scale_low=scale_low,
+        )
+    finally:
+        scratch.close()
+    if spare_height < 0.0 or scale < scale_low - 0.001:
+        return None
+    return {
+        "frame_ids": [frame.id for frame in frames],
+        "rect": tuple(rect),
+        "html": content,
+        "css": css,
+        "scale_low": scale_low,
+        "scale": scale,
+        "font_size": base_font_size * scale,
+    }
+
+
+def _draw_citation_group(
+    page: fitz.Page, plan: dict[str, Any], font_file: str
+) -> None:
+    path = Path(font_file)
+    archive = fitz.Archive(str(path.parent))
+    spare_height, scale = page.insert_htmlbox(
+        fitz.Rect(plan["rect"]),
+        plan["html"],
+        css=plan["css"],
+        archive=archive,
+        scale_low=float(plan["scale_low"]),
+    )
+    if spare_height < 0.0 or scale < float(plan["scale_low"]) - 0.001:
+        raise LayoutError("Citation text stopped fitting during final draw.")
+
+
 def _draw_segment(
     page: fitz.Page,
     frame: LayoutFrame,
@@ -1031,6 +1643,34 @@ def _draw_segment(
 ) -> None:
     if not segment["text"]:
         return
+    markers = [str(item) for item in segment.get("citation_markers", [])]
+    if markers and font_file and frame.rotation == 0:
+        alignment = (
+            frame.alignment
+            if frame.role in {"heading", "header", "footer", "caption"}
+            else "left"
+        )
+        css, archive = _html_css(
+            font_file,
+            float(segment["font_size"]),
+            line_height,
+            frame.color,
+            alignment=alignment,
+        )
+        scale_low = float(segment.get("rich_scale_low", 1.0))
+        spare_height, scale = page.insert_htmlbox(
+            fitz.Rect(segment["rect"]),
+            _citation_html(segment["text"], markers),
+            css=css,
+            archive=archive,
+            scale_low=scale_low,
+            rotate=frame.rotation,
+        )
+        if spare_height >= 0.0 and scale >= scale_low - 0.001:
+            segment["rich_scale"] = scale
+            segment["effective_font_size"] = float(segment["font_size"]) * scale
+            return
+        segment["citation_superscript_fallback"] = True
     shape = page.new_shape()
     result = shape.insert_textbox(
         fitz.Rect(segment["rect"]),
@@ -1040,10 +1680,10 @@ def _draw_segment(
         fontsize=float(segment["font_size"]),
         lineheight=line_height,
         color=_rgb_from_pdf_color(frame.color),
-        align=_fitz_alignment(frame.alignment),
+        align=_fitz_alignment(frame.alignment, frame.role),
         rotate=frame.rotation,
     )
-    if result < -0.05:
+    if result < 0.0:
         raise LayoutError(f"Text stopped fitting during final draw for {frame.id}.")
     shape.commit(overlay=True)
 
@@ -1149,9 +1789,15 @@ def compose_preserved_pdf(
     *,
     font_path: Path | None = None,
     min_font_size: float = 6.0,
-    min_font_ratio: float = 0.72,
+    min_font_ratio: float = 0.65,
     line_height: float = 1.18,
+    secondary_min_font_size: float = 5.0,
+    secondary_min_font_ratio: float = 0.55,
+    secondary_line_height: float = 1.05,
     complex_background_policy: str = "skip",
+    citation_groups: list[CitationGroup] | None = None,
+    citation_translations: dict[str, str] | None = None,
+    citation_stats: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if complex_background_policy not in {"skip", "fill"}:
         raise LayoutError("complex_background_policy must be 'skip' or 'fill'.")
@@ -1162,81 +1808,408 @@ def compose_preserved_pdf(
     toc_pages = _toc_pages(layout)
     output_pdf.parent.mkdir(parents=True, exist_ok=True)
     issues: list[dict[str, Any]] = []
-    render_plans: list[dict[str, Any]] = []
+    plan_by_unit: dict[str, dict[str, Any]] = {}
+    flow_plans: list[dict[str, Any]] = []
+    citation_plans: list[dict[str, Any]] = []
+    running_header_plans: list[dict[str, Any]] = []
     replaced_frames: set[str] = set()
+    citation_groups = citation_groups or []
+    citation_translations = citation_translations or {}
+    citation_stats = citation_stats or {}
+    unit_indexes = {unit.id: index for index, unit in enumerate(units)}
+    units_by_id = {unit.id: unit for unit in units}
+    unit_for_frame = {
+        frame_id: unit.id for unit in units for frame_id in unit.frame_ids
+    }
+    suspicious_by_page: dict[int, list[str]] = {}
+    for unit in units:
+        translation = (translations.get(unit.id) or "").strip()
+        if len(unit.pages) != 1 or not translation:
+            continue
+        if (
+            unit.char_count <= 40
+            and len(translation) > max(45, unit.char_count * 3)
+        ):
+            suspicious_by_page.setdefault(unit.pages[0], []).append(unit.id)
+    preserved_layout_pages: set[int] = set()
+    for page in layout.pages:
+        translatable_frames = [frame for frame in page.frames if frame.translatable]
+        short_frames = [frame for frame in translatable_frames if len(frame.text) <= 40]
+        x_columns = {round(frame.bbox[0] / 20) for frame in short_frames}
+        if (
+            len(translatable_frames) >= 8
+            and len(short_frames) >= 5
+            and len(x_columns) >= 3
+            and len(suspicious_by_page.get(page.number, [])) >= 2
+        ):
+            preserved_layout_pages.add(page.number)
+            issues.append(
+                {
+                    "type": "semantic_alignment_page_preserved",
+                    "pages": [page.number],
+                    "suspicious_unit_ids": suspicious_by_page[page.number],
+                }
+            )
 
     with fitz.open(input_pdf) as document:
         saved_links = _capture_links(document)
         backgrounds = {
             frame.id: _background_sample(document[frame.page - 1], frame)
-            for unit in units
-            for frame in (frame_map[frame_id] for frame_id in unit.frame_ids)
+            for page in layout.pages
+            for frame in page.frames
         }
 
-        for unit in units:
-            translation = (translations.get(unit.id) or "").strip()
-            frames = [frame_map[frame_id] for frame_id in unit.frame_ids]
-            if not translation:
-                issues.append({"unit_id": unit.id, "type": "missing_translation", "pages": unit.pages})
+        active_citation_groups = [
+            group for group in citation_groups if citation_translations.get(group.id)
+        ]
+        mixed_headers: dict[str, dict[str, Any]] = {}
+        translated_heading_candidates: dict[str, list[str]] = {}
+        page_sizes = {
+            page.number: (page.width, page.height) for page in layout.pages
+        }
+        for group in active_citation_groups:
+            if not group.frame_ids:
                 continue
-            complex_frames = [
-                frame.id for frame in frames if backgrounds[frame.id]["complex"]
-            ]
-            if complex_frames and complex_background_policy == "skip":
-                issues.append(
-                    {
-                        "unit_id": unit.id,
-                        "type": "complex_background_skipped",
-                        "pages": unit.pages,
-                        "frame_ids": complex_frames,
-                    }
-                )
-                continue
-            toc_fit = _fit_toc_unit(
-                document,
-                frames,
-                translation,
-                toc_pages,
-                min_font_size,
-                min_font_ratio,
-                font_name,
-                font_file,
-                line_height,
+            first_frame = frame_map[group.frame_ids[0]]
+            page_width, page_height = page_sizes[group.page]
+            mixed_header = _mixed_running_header(
+                first_frame, page_width, page_height
             )
-            if toc_fit is None:
-                segments, scale, remaining = _fit_linked_frames(
+            if mixed_header is None:
+                continue
+            mixed_headers[group.id] = mixed_header
+            unit_id = unit_for_frame.get(first_frame.id)
+            candidate = _running_heading_translation(
+                translations.get(unit_id, "") if unit_id else "",
+                mixed_header["number_span"].text.strip(),
+            )
+            if candidate:
+                translated_heading_candidates.setdefault(
+                    mixed_header["key"], []
+                ).append(candidate)
+        translated_running_headings = {
+            key: Counter(candidates).most_common(1)[0][0]
+            for key, candidates in translated_heading_candidates.items()
+        }
+        citation_reserved_frames = {
+            frame_id for group in active_citation_groups for frame_id in group.frame_ids
+        }
+        for group in active_citation_groups:
+            if group.page in preserved_layout_pages:
+                continue
+            frames = [frame_map[frame_id] for frame_id in group.frame_ids]
+            citation_translation = citation_translations[group.id]
+            mixed_header = mixed_headers.get(group.id)
+            header_plan: list[dict[str, Any]] | None = None
+            if mixed_header is not None:
+                heading_translation = translated_running_headings.get(
+                    mixed_header["key"], mixed_header["heading_text"]
+                )
+                header_plan = _fit_running_header(
                     document,
-                    frames,
-                    translation,
+                    frames[0],
+                    mixed_header,
+                    heading_translation,
                     min_font_size,
                     min_font_ratio,
                     font_name,
                     font_file,
                     line_height,
                 )
-            else:
-                segments, scale, remaining = toc_fit
-            if remaining:
+                translated_lines = citation_translation.splitlines()
+                if header_plan is not None and len(frames) > 1 and len(translated_lines) > 1:
+                    frames = frames[1:]
+                    citation_translation = "\n".join(translated_lines[1:]).strip()
+                else:
+                    header_plan = None
+            complex_frames = [
+                frame
+                for frame in frames
+                if backgrounds[frame.id]["complex"]
+            ]
+            if complex_frames and complex_background_policy == "skip":
+                image_frames = [
+                    frame.id
+                    for frame in complex_frames
+                    if backgrounds[frame.id]["complex_reason"] == "image_overlap"
+                ]
                 issues.append(
                     {
-                        "unit_id": unit.id,
-                        "type": "overflow",
-                        "pages": unit.pages,
-                        "remaining_characters": len(remaining),
-                        "remaining_preview": remaining[:160],
-                        "minimum_scale": round(scale, 4),
+                        "citation_group_id": group.id,
+                        "type": (
+                            "genuine_image_overlap_skipped"
+                            if image_frames
+                            else "complex_background_skipped"
+                        ),
+                        "pages": [group.page],
+                        "frame_ids": [frame.id for frame in complex_frames],
                     }
                 )
                 continue
-            render_plans.append(
+            group_plan = _fit_citation_group(
+                document[group.page - 1].rect,
+                frames,
+                citation_translation,
+                font_file,
+                secondary_min_font_size,
+                secondary_min_font_ratio,
+                secondary_line_height,
+            )
+            if group_plan is None:
+                issues.append(
+                    {
+                        "citation_group_id": group.id,
+                        "type": "citation_overflow",
+                        "pages": [group.page],
+                        "minimum_font_size": secondary_min_font_size,
+                    }
+                )
+                continue
+            group_plan.update(
                 {
-                    "unit_id": unit.id,
-                    "pages": unit.pages,
-                    "scale": round(scale, 4),
-                    "segments": segments,
+                    "citation_group_id": group.id,
+                    "role": group.role,
+                    "page": group.page,
+                    "member_unit_ids": group.member_unit_ids,
                 }
             )
-            replaced_frames.update(unit.frame_ids)
+            if header_plan is not None:
+                running_header_plans.extend(header_plan)
+            citation_plans.append(group_plan)
+            replaced_frames.update(group.frame_ids)
+
+        overflow_candidates: dict[str, dict[str, Any]] = {}
+
+        for unit in units:
+            translation = (translations.get(unit.id) or "").strip()
+            frames = [frame_map[frame_id] for frame_id in unit.frame_ids]
+            if any(page in preserved_layout_pages for page in unit.pages):
+                continue
+            reserved = [frame.id for frame in frames if frame.id in citation_reserved_frames]
+            if reserved:
+                if all(frame.id in citation_reserved_frames for frame in frames):
+                    continue
+                issues.append(
+                    {
+                        "unit_id": unit.id,
+                        "type": "citation_partial_unit_preserved",
+                        "pages": unit.pages,
+                        "frame_ids": reserved,
+                    }
+                )
+                continue
+            if not translation:
+                issues.append({"unit_id": unit.id, "type": "missing_translation", "pages": unit.pages})
+                continue
+            if len(frames) == 1:
+                page_width, page_height = page_sizes[frames[0].page]
+                mixed_header = _mixed_running_header(
+                    frames[0], page_width, page_height
+                )
+                if mixed_header is not None:
+                    heading_translation = _running_heading_translation(
+                        translation,
+                        mixed_header["number_span"].text.strip(),
+                    )
+                    if heading_translation:
+                        header_plan = _fit_running_header(
+                            document,
+                            frames[0],
+                            mixed_header,
+                            heading_translation,
+                            min_font_size,
+                            min_font_ratio,
+                            font_name,
+                            font_file,
+                            line_height,
+                        )
+                        if header_plan is not None:
+                            running_header_plans.extend(header_plan)
+                            plan_by_unit[unit.id] = {
+                                "unit_id": unit.id,
+                                "unit_ids": [unit.id],
+                                "pages": unit.pages,
+                                "scale": 1.0,
+                                "segments": [],
+                                "line_height": line_height,
+                                "page_local_reflow": False,
+                                "running_header": True,
+                            }
+                            continue
+            complex_frame_objects = [
+                frame for frame in frames if backgrounds[frame.id]["complex"]
+            ]
+            if complex_frame_objects and complex_background_policy == "skip":
+                image_frames = [
+                    frame.id
+                    for frame in complex_frame_objects
+                    if backgrounds[frame.id]["complex_reason"] == "image_overlap"
+                ]
+                issues.append(
+                    {
+                        "unit_id": unit.id,
+                        "type": (
+                            "genuine_image_overlap_skipped"
+                            if image_frames
+                            else "complex_background_skipped"
+                        ),
+                        "pages": unit.pages,
+                        "frame_ids": [frame.id for frame in complex_frame_objects],
+                    }
+                )
+                continue
+            secondary = all(
+                frame.role in {"footnote", "reference", "caption"} for frame in frames
+            )
+            fit_min_size = secondary_min_font_size if secondary else min_font_size
+            fit_min_ratio = secondary_min_font_ratio if secondary else min_font_ratio
+            fit_line_height = secondary_line_height if secondary else line_height
+            toc_fit = _fit_toc_unit(
+                document,
+                frames,
+                translation,
+                toc_pages,
+                fit_min_size,
+                fit_min_ratio,
+                font_name,
+                font_file,
+                fit_line_height,
+            )
+            if toc_fit is None:
+                segments, scale, remaining = _fit_linked_frames(
+                    document,
+                    frames,
+                    translation,
+                    fit_min_size,
+                    fit_min_ratio,
+                    font_name,
+                    font_file,
+                    fit_line_height,
+                )
+            else:
+                segments, scale, remaining = toc_fit
+            if remaining:
+                overflow_candidates[unit.id] = {
+                    "unit": unit,
+                    "frames": frames,
+                    "remaining": remaining,
+                    "scale": scale,
+                    "line_height": fit_line_height,
+                }
+                continue
+            markers = [marker for frame in frames for marker in citation_markers(frame)]
+            if markers:
+                _assign_citation_markers(segments, markers)
+            plan_by_unit[unit.id] = {
+                "unit_id": unit.id,
+                "unit_ids": [unit.id],
+                "pages": unit.pages,
+                "scale": round(scale, 4),
+                "segments": segments,
+                "line_height": fit_line_height,
+                "page_local_reflow": False,
+            }
+
+        recovered_overflow_units: set[str] = set()
+        reflow_member_units: set[str] = set()
+        for unit_id in sorted(overflow_candidates, key=lambda item: unit_indexes[item]):
+            if unit_id in recovered_overflow_units:
+                continue
+            unit = units_by_id[unit_id]
+            candidate = overflow_candidates[unit_id]
+            if len(unit.pages) != 1 or unit.pages[0] in toc_pages:
+                continue
+            if not all(frame.role == "body" for frame in candidate["frames"]):
+                continue
+            center = unit_indexes[unit_id]
+            member_indexes = [center]
+            for distance in range(1, 4):
+                for neighbor_index in (center - distance, center + distance):
+                    if neighbor_index < 0 or neighbor_index >= len(units):
+                        continue
+                    neighbor = units[neighbor_index]
+                    if len(neighbor.pages) != 1 or neighbor.pages != unit.pages:
+                        continue
+                    neighbor_frames = [frame_map[item] for item in neighbor.frame_ids]
+                    if not all(frame.role == "body" for frame in neighbor_frames):
+                        continue
+                    if any(frame.id in citation_reserved_frames for frame in neighbor_frames):
+                        continue
+                    if any(backgrounds[frame.id]["complex"] for frame in neighbor_frames):
+                        continue
+                    if not translations.get(neighbor.id):
+                        continue
+                    member_indexes.append(neighbor_index)
+                if len(member_indexes) >= 5:
+                    break
+            member_indexes = sorted(set(member_indexes))[:5]
+            if len(member_indexes) < 2:
+                continue
+            members = [units[index] for index in member_indexes]
+            if any(member.id in reflow_member_units for member in members):
+                continue
+            flow_frames = sorted(
+                [frame_map[frame_id] for member in members for frame_id in member.frame_ids],
+                key=lambda frame: (frame.page, frame.bbox[1], frame.bbox[0]),
+            )
+            flow_text_parts: list[str] = []
+            flow_markers: list[str] = []
+            for member in members:
+                member_markers = [
+                    marker
+                    for frame_id in member.frame_ids
+                    for marker in citation_markers(frame_map[frame_id])
+                ]
+                flow_markers.extend(member_markers)
+                flow_text_parts.append(translations[member.id].strip())
+            flow_segments, flow_scale, flow_remaining = _fit_linked_frames(
+                document,
+                flow_frames,
+                "\n\n".join(flow_text_parts),
+                min_font_size,
+                min_font_ratio,
+                font_name,
+                font_file,
+                line_height,
+            )
+            if flow_remaining:
+                continue
+            _assign_citation_markers(flow_segments, flow_markers)
+            for member in members:
+                plan_by_unit.pop(member.id, None)
+                if member.id in overflow_candidates:
+                    recovered_overflow_units.add(member.id)
+                reflow_member_units.add(member.id)
+            flow_plans.append(
+                {
+                    "unit_id": unit_id,
+                    "unit_ids": [member.id for member in members],
+                    "pages": unit.pages,
+                    "scale": round(flow_scale, 4),
+                    "segments": flow_segments,
+                    "line_height": line_height,
+                    "page_local_reflow": True,
+                }
+            )
+
+        for unit_id, candidate in overflow_candidates.items():
+            if unit_id in recovered_overflow_units:
+                continue
+            issues.append(
+                {
+                    "unit_id": unit_id,
+                    "type": "overflow",
+                    "pages": candidate["unit"].pages,
+                    "remaining_characters": len(candidate["remaining"]),
+                    "remaining_preview": candidate["remaining"][:160],
+                    "minimum_scale": round(candidate["scale"], 4),
+                }
+            )
+
+        render_plans = list(plan_by_unit.values()) + flow_plans
+        for plan in render_plans:
+            for unit_id in plan["unit_ids"]:
+                replaced_frames.update(units_by_id[unit_id].frame_ids)
 
         for frame_id in replaced_frames:
             frame = frame_map[frame_id]
@@ -1257,20 +2230,72 @@ def compose_preserved_pdf(
                     segment,
                     font_name,
                     font_file,
-                    line_height,
+                    float(plan["line_height"]),
                 )
 
+        for plan in citation_plans:
+            _draw_citation_group(document[plan["page"] - 1], plan, font_file)
+
+        for item in running_header_plans:
+            frame = item["frame"]
+            _draw_segment(
+                document[frame.page - 1],
+                frame,
+                item["segment"],
+                font_name,
+                font_file,
+                line_height,
+            )
+
         _restore_links(document, saved_links)
-        document.subset_fonts(fallback=True)
+        fonts_subset = len(document) <= 100
+        if fonts_subset:
+            try:
+                document.subset_fonts(fallback=True)
+            except RuntimeError:
+                fonts_subset = False
         document.save(output_pdf, garbage=4, deflate=True, clean=True)
 
     structural = validate_preserved_output(layout, input_pdf, output_pdf)
+    rendered_unit_ids = {
+        unit_id for plan in render_plans for unit_id in plan["unit_ids"]
+    }
+    rendered_unit_ids.update(
+        unit_id for plan in citation_plans for unit_id in plan["member_unit_ids"]
+    )
+    rendered_font_sizes = [
+        float(segment.get("effective_font_size", segment["font_size"]))
+        for plan in render_plans
+        for segment in plan["segments"]
+        if segment.get("text")
+    ] + [float(plan["font_size"]) for plan in citation_plans] + [
+        float(item["segment"].get("effective_font_size", item["segment"]["font_size"]))
+        for item in running_header_plans
+    ]
+    role_counts = {
+        role: sum(1 for page in layout.pages for frame in page.frames if frame.role == role)
+        for role in (
+            "body",
+            "heading",
+            "caption",
+            "footnote",
+            "reference",
+            "header",
+            "footer",
+            "page_number",
+        )
+    }
+    false_background_recoveries = sum(
+        1
+        for background in backgrounds.values()
+        if background.get("legacy_complex") and not background["complex"]
+    )
     report = {
         "schema_version": LAYOUT_SCHEMA_VERSION,
         "input_pdf": str(input_pdf),
         "output_pdf": str(output_pdf),
         "unit_count": len(units),
-        "translated_units": len(render_plans),
+        "translated_units": len(rendered_unit_ids),
         "replaced_frames": len(replaced_frames),
         "cross_page_units": sum(1 for unit in units if unit.crosses_page),
         "toc_pages": sorted(toc_pages),
@@ -1281,6 +2306,31 @@ def compose_preserved_pdf(
             if segment.get("toc_row")
         ),
         "complex_background_policy": complex_background_policy,
+        "role_counts": role_counts,
+        "citation_group_count": len(citation_groups),
+        "citation_groups_rendered": len(citation_plans),
+        "running_headers_recovered": len(running_header_plans) // 2,
+        "citation_groups_refreshed": int(citation_stats.get("refreshed", 0)),
+        "citation_parse_fallbacks": int(citation_stats.get("parse_fallbacks", 0)),
+        "false_background_recoveries": false_background_recoveries,
+        "genuine_image_skips": sum(
+            1 for issue in issues if issue["type"] == "genuine_image_overlap_skipped"
+        ),
+        "page_local_reflow_recoveries": len(flow_plans),
+        "preserved_layout_pages": sorted(preserved_layout_pages),
+        "remaining_overflow": sum(
+            1 for issue in issues if issue["type"] in {"overflow", "citation_overflow"}
+        ),
+        "smallest_rendered_font_size": (
+            round(min(rendered_font_sizes), 3) if rendered_font_sizes else None
+        ),
+        "citation_superscript_fallbacks": sum(
+            1
+            for plan in render_plans
+            for segment in plan["segments"]
+            if segment.get("citation_superscript_fallback")
+        ),
+        "fonts_subset": fonts_subset,
         "font": str(resolved_font),
         "issues": issues,
         "issue_count": len(issues),

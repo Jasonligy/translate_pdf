@@ -38,14 +38,17 @@ from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import PageBreak, Paragraph, SimpleDocTemplate, Spacer
 
 from preserve_layout import (
+    CitationGroup,
     LAYOUT_SCHEMA_VERSION,
     LayoutError,
     SemanticUnit,
     TranslationBatch,
+    build_citation_groups,
     build_semantic_units,
     build_translation_batches,
     compose_preserved_pdf,
     extract_layout,
+    save_citation_artifacts,
     save_layout_artifacts,
     select_context_after,
     select_context_before,
@@ -81,11 +84,14 @@ Return only the Chinese translation."""
 DEFAULT_MODEL = "deepseek-v4-flash"
 DEFAULT_BASE_URL = "https://api.deepseek.com"
 LAYOUT_PROMPT_VERSION = "layout-v2-sliding-window"
+CITATION_PROMPT_VERSION = "citation-v1-protected-hybrid"
 
 PAGE_MARKER_RE = re.compile(r"^<!--\s*page\s+(\d+)\s*-->$")
 ENGLISH_WORD_RE = re.compile(r"[A-Za-z]+(?:['-][A-Za-z]+)?")
 PAGE_NUMBER_RE = re.compile(r"^(?:[-\s]*)?(?:\d{1,4}|[ivxlcdmIVXLCDM]{1,12})(?:[-\s]*)?$")
 WHITESPACE_RE = re.compile(r"\s+")
+PROTECTED_TOKEN_RE = re.compile(r"⟦P\d{4}⟧")
+CITATION_URL_RE = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
 
 CJK_FONT_CANDIDATES = [
     ("/System/Library/Fonts/Hiragino Sans GB.ttc", 0),
@@ -107,6 +113,14 @@ class Chunk:
     word_count: int
     char_count: int
     sha256: str
+
+
+@dataclasses.dataclass(frozen=True)
+class PreparedCitation:
+    group: CitationGroup
+    protected_source: str
+    protected_tokens: dict[str, str]
+    parse_fallbacks: int
 
 
 class PipelineError(RuntimeError):
@@ -834,6 +848,198 @@ def _layout_batch_messages(
     ]
 
 
+def _protect_citation_group(
+    group: CitationGroup,
+    frame_map: dict[str, Any],
+    policy: str,
+) -> PreparedCitation:
+    tokens: dict[str, str] = {}
+    fallback_count = 0
+
+    def protect(value: str) -> str:
+        token = f"⟦P{len(tokens):04d}⟧"
+        tokens[token] = value
+        return token
+
+    def protect_pattern(text: str, pattern: re.Pattern[str]) -> str:
+        return pattern.sub(lambda match: protect(match.group(0)), text)
+
+    protected_lines: list[str] = []
+    for frame_id in group.frame_ids:
+        frame = frame_map[frame_id]
+        source = frame.text.strip()
+        if not source:
+            continue
+        if policy == "preserve":
+            protected_lines.append(protect(source))
+            fallback_count += 1
+            continue
+
+        citation_evidence = bool(
+            re.search(r"\b(?:18|19|20)\d{2}\b", source)
+            or re.search(r"\b(?:doi|isbn|vol\.|pp?\.)\b", source, re.IGNORECASE)
+            or CITATION_URL_RE.search(source)
+            or any(span.flags & 2 for span in frame.spans)
+        )
+        leading_reference = bool(re.match(r"^\s*[-*•]\s+", source))
+        leading_footnote = re.match(r"^\s*\d{1,3}\s+", source)
+
+        if policy == "hybrid" and group.role == "reference" and not leading_reference:
+            protected_lines.append(protect(source))
+            fallback_count += 1
+            continue
+
+        if policy == "hybrid" and group.role == "footnote" and citation_evidence:
+            if not leading_footnote:
+                protected_lines.append(protect(source))
+                fallback_count += 1
+                continue
+
+        working = source
+        if policy == "hybrid":
+            boundary_candidates: list[int] = []
+            quote_positions = [
+                position
+                for marker in ('“', '"')
+                if (position := working.find(marker)) > 1
+            ]
+            boundary_candidates.extend(quote_positions)
+            for span in frame.spans:
+                if not (span.flags & 2) or not span.text.strip():
+                    continue
+                position = working.find(span.text.strip())
+                if position > 1:
+                    boundary_candidates.append(position)
+            if boundary_candidates:
+                boundary = min(boundary_candidates)
+                prefix = working[:boundary]
+                working = protect(prefix) + working[boundary:]
+            elif leading_reference:
+                author_match = re.match(
+                    r"^(\s*[-*•]\s+[^,]{2,80},\s*[^,]{1,80},\s*)",
+                    working,
+                )
+                if author_match:
+                    working = protect(author_match.group(1)) + working[author_match.end() :]
+                else:
+                    protected_lines.append(protect(source))
+                    fallback_count += 1
+                    continue
+            elif leading_footnote:
+                marker_text = leading_footnote.group(0)
+                working = protect(marker_text) + working[leading_footnote.end() :]
+
+            for span in frame.spans:
+                value = span.text.strip()
+                if not value or not (span.flags & 2) or value not in working:
+                    continue
+                position = working.find(value)
+                before = working[max(0, position - 18) : position]
+                after = working[position + len(value) : position + len(value) + 35]
+                if re.search(r"[\"”’']\s*,?\s*$", before) and re.search(
+                    r"\d|\(", after
+                ):
+                    working = working.replace(value, protect(value), 1)
+
+        working = protect_pattern(working, CITATION_URL_RE)
+        working = protect_pattern(
+            working,
+            re.compile(r"\b(?:doi:\s*)?10\.\d{4,9}/\S+", re.IGNORECASE),
+        )
+        working = protect_pattern(
+            working,
+            re.compile(r"\([^()]*\b(?:18|19|20)\d{2}\b[^()]*\)"),
+        )
+        working = protect_pattern(
+            working,
+            re.compile(r"\bpp?\.\s*\d+(?:\s*[-–]\s*\d+)?", re.IGNORECASE),
+        )
+        working = protect_pattern(
+            working,
+            re.compile(r"\b\d+\s*[-–]\s*\d+\b"),
+        )
+        working = protect_pattern(
+            working,
+            re.compile(r"\b(?:18|19|20)\d{2}\b"),
+        )
+        protected_lines.append(working)
+
+    protected_source = "\n".join(protected_lines)
+    return PreparedCitation(
+        group=group,
+        protected_source=protected_source,
+        protected_tokens=tokens,
+        parse_fallbacks=fallback_count,
+    )
+
+
+def _restore_protected_tokens(text: str, tokens: dict[str, str]) -> str:
+    restored = text
+    for token, value in tokens.items():
+        restored = restored.replace(token, value)
+    return restored
+
+
+def _protected_tokens_are_valid(text: str, tokens: dict[str, str]) -> bool:
+    present = PROTECTED_TOKEN_RE.findall(text)
+    return (
+        set(present) == set(tokens)
+        and len(present) == len(tokens)
+        and all(text.count(token) == 1 for token in tokens)
+    )
+
+
+def _citation_system_prompt(policy: str) -> str:
+    policy_instruction = {
+        "hybrid": (
+            "Translate titles and explanatory prose into Simplified Chinese. "
+            "Authors, journals, publication data, years, page ranges, URLs, and citation "
+            "markers have been replaced by protected tokens."
+        ),
+        "translate": (
+            "Translate the citation text naturally into Simplified Chinese while retaining "
+            "protected numeric and URL tokens."
+        ),
+        "preserve": "Return the protected source exactly.",
+    }[policy]
+    return (
+        "You are translating fixed-layout academic citations and footnotes. "
+        + policy_instruction
+        + " Copy every token shaped like ⟦P0000⟧ exactly once and unchanged. "
+        "Preserve line breaks, leading hyphens, and reference order. "
+        "Return strict JSON only with this shape: "
+        '{"translations":[{"id":"c0001-reference","text":"translation"}]}. '
+        "Return every requested ID exactly once and no commentary."
+    )
+
+
+def _citation_batch_messages(
+    target_ids: list[str],
+    prepared_map: dict[str, PreparedCitation],
+    glossary: str,
+    policy: str,
+) -> list[dict[str, str]]:
+    target = [
+        {
+            "id": group_id,
+            "page": prepared_map[group_id].group.page,
+            "role": prepared_map[group_id].group.role,
+            "source": prepared_map[group_id].protected_source,
+        }
+        for group_id in target_ids
+    ]
+    return [
+        {"role": "system", "content": _citation_system_prompt(policy)},
+        {
+            "role": "user",
+            "content": json.dumps(
+                {"glossary_and_style": glossary or "(none)", "target_units": target},
+                ensure_ascii=False,
+            ),
+        },
+    ]
+
+
 def _parse_layout_translations(
     content: str,
     expected_ids: list[str],
@@ -1066,6 +1272,418 @@ def _load_layout_cache(
     return translation or None
 
 
+def load_layout_translations_for_render(
+    units: list[SemanticUnit], out_dir: Path, model: str
+) -> dict[str, str]:
+    translation_dir = out_dir / "layout" / "translations"
+    translations: dict[str, str] = {}
+    missing: list[str] = []
+    for unit in units:
+        path = translation_dir / f"{unit.id}.json"
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, json.JSONDecodeError, OSError):
+            missing.append(unit.id)
+            continue
+        if (
+            payload.get("source_sha256") != unit.source_sha256
+            or payload.get("model") != model
+        ):
+            missing.append(unit.id)
+            continue
+        translation = str(payload.get("translation") or "").strip()
+        if not translation:
+            missing.append(unit.id)
+            continue
+        translations[unit.id] = translation
+    if missing:
+        raise PipelineError(
+            "Render-only mode needs valid cached body translations; missing or stale IDs: "
+            + ", ".join(missing[:12])
+            + (f" ({len(missing)} total)" if len(missing) > 12 else "")
+        )
+    return translations
+
+
+def _citation_cache_path(out_dir: Path, group_id: str) -> Path:
+    return out_dir / "layout" / "citations" / "translations" / f"{group_id}.json"
+
+
+def _write_citation_cache(
+    out_dir: Path,
+    prepared: PreparedCitation,
+    protected_translation: str,
+    model: str,
+    policy: str,
+) -> None:
+    path = _citation_cache_path(out_dir, prepared.group.id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    restored = _restore_protected_tokens(
+        protected_translation, prepared.protected_tokens
+    )
+    payload = {
+        "schema_version": LAYOUT_SCHEMA_VERSION,
+        "citation_prompt_version": CITATION_PROMPT_VERSION,
+        "citation_policy": policy,
+        "group_id": prepared.group.id,
+        "page": prepared.group.page,
+        "role": prepared.group.role,
+        "source_sha256": prepared.group.source_sha256,
+        "protected_source_sha256": sha256_text(prepared.protected_source),
+        "model": model,
+        "protected_tokens": prepared.protected_tokens,
+        "parse_fallbacks": prepared.parse_fallbacks,
+        "protected_translation": protected_translation,
+        "translation": restored,
+        "translated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+
+
+def _load_citation_cache(
+    out_dir: Path,
+    prepared: PreparedCitation,
+    model: str,
+    policy: str,
+) -> str | None:
+    path = _citation_cache_path(out_dir, prepared.group.id)
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return None
+    if (
+        payload.get("citation_prompt_version") != CITATION_PROMPT_VERSION
+        or payload.get("citation_policy") != policy
+        or payload.get("source_sha256") != prepared.group.source_sha256
+        or payload.get("protected_source_sha256")
+        != sha256_text(prepared.protected_source)
+        or payload.get("model") != model
+        or payload.get("protected_tokens") != prepared.protected_tokens
+    ):
+        return None
+    protected_translation = str(payload.get("protected_translation") or "").strip()
+    if not protected_translation or not _protected_tokens_are_valid(
+        protected_translation, prepared.protected_tokens
+    ):
+        return None
+    return _restore_protected_tokens(
+        protected_translation, prepared.protected_tokens
+    )
+
+
+def _request_citation_units(
+    client: DeepSeekClient,
+    unit_ids: list[str],
+    prepared_map: dict[str, PreparedCitation],
+    glossary: str,
+    args: argparse.Namespace,
+) -> tuple[dict[str, str], dict[str, Any], float | None, str | None]:
+    messages = _citation_batch_messages(
+        unit_ids, prepared_map, glossary, args.citation_policy
+    )
+    request_payload: dict[str, Any] = {"model": args.model, "messages": messages}
+    if args.thinking:
+        request_payload["thinking"] = {"type": "enabled"}
+        request_payload["reasoning_effort"] = "high"
+    else:
+        request_payload["thinking"] = {"type": "disabled"}
+        request_payload["temperature"] = args.temperature
+    response = client.chat_completion(request_payload)
+    usage = response.get("usage") or {}
+    cost = actual_cost_usd(args.model, usage)
+    choices = response.get("choices") or []
+    if not choices:
+        return {}, usage, cost, "DeepSeek citation response has no choices"
+    content = str((choices[0].get("message") or {}).get("content") or "").strip()
+    if not content:
+        return {}, usage, cost, "DeepSeek returned empty citation content"
+    try:
+        parsed = _parse_layout_translations(
+            content, unit_ids, allow_partial=True, ignore_unexpected=True
+        )
+    except PipelineError as exc:
+        return {}, usage, cost, str(exc)
+    invalid_ids = [
+        group_id
+        for group_id, translation in parsed.items()
+        if not _protected_tokens_are_valid(
+            translation, prepared_map[group_id].protected_tokens
+        )
+    ]
+    for group_id in invalid_ids:
+        parsed.pop(group_id, None)
+    error = (
+        "protected citation tokens were omitted, changed, or duplicated for "
+        + ", ".join(invalid_ids[:8])
+        if invalid_ids
+        else None
+    )
+    return parsed, usage, cost, error
+
+
+def _translate_citations_with_recovery(
+    client: DeepSeekClient,
+    target_ids: list[str],
+    prepared_map: dict[str, PreparedCitation],
+    glossary: str,
+    args: argparse.Namespace,
+    on_partial: Callable[[dict[str, str]], None],
+) -> tuple[dict[str, str], dict[str, int], float, int]:
+    completed: dict[str, str] = {}
+    total_usage: dict[str, int] = {}
+    total_cost = 0.0
+    request_count = 0
+    queue: list[list[str]] = [target_ids]
+    while queue:
+        group = [group_id for group_id in queue.pop(0) if group_id not in completed]
+        if not group:
+            continue
+        remaining = group
+        last_error: str | None = None
+        for response_attempt in range(args.response_retries + 1):
+            parsed, usage, cost, response_error = _request_citation_units(
+                client, remaining, prepared_map, glossary, args
+            )
+            request_count += 1
+            _add_usage(total_usage, usage)
+            total_cost += float(cost or 0)
+            last_error = response_error
+            new_items = {
+                group_id: translation
+                for group_id, translation in parsed.items()
+                if group_id not in completed
+            }
+            if new_items:
+                completed.update(new_items)
+                on_partial(new_items)
+            remaining = [group_id for group_id in remaining if group_id not in completed]
+            if not remaining:
+                break
+            if response_attempt < args.response_retries:
+                reason = f" ({last_error})" if last_error else ""
+                print(
+                    f"retry citation response: {len(remaining)} omitted groups{reason}; "
+                    f"retrying only {', '.join(remaining[:6])}"
+                )
+        if not remaining:
+            continue
+        if len(remaining) > 1:
+            midpoint = len(remaining) // 2
+            queue.insert(0, remaining[midpoint:])
+            queue.insert(0, remaining[:midpoint])
+            print(
+                f"split citation request: {len(remaining)} unresolved groups into "
+                f"{midpoint} and {len(remaining) - midpoint}"
+            )
+            continue
+        reason = f": {last_error}" if last_error else ""
+        raise PipelineError(
+            f"Citation translation still omitted {remaining[0]} after "
+            f"{args.response_retries + 1} attempts{reason}"
+        )
+    return completed, total_usage, total_cost, request_count
+
+
+def _citation_batches(
+    prepared: list[PreparedCitation], max_words: int, max_chars: int
+) -> list[list[str]]:
+    batches: list[list[str]] = []
+    current: list[str] = []
+    words = 0
+    chars = 0
+    for item in prepared:
+        item_words = item.group.word_count
+        item_chars = len(item.protected_source)
+        if current and (words + item_words > max_words or chars + item_chars > max_chars):
+            batches.append(current)
+            current = []
+            words = 0
+            chars = 0
+        current.append(item.group.id)
+        words += item_words
+        chars += item_chars
+    if current:
+        batches.append(current)
+    return batches
+
+
+def prepare_citation_groups(
+    groups: list[CitationGroup],
+    frame_map: dict[str, Any],
+    policy: str,
+) -> list[PreparedCitation]:
+    return [_protect_citation_group(group, frame_map, policy) for group in groups]
+
+
+def print_citation_estimate(
+    prepared: list[PreparedCitation], model: str
+) -> dict[str, Any]:
+    source = "\n".join(item.protected_source for item in prepared)
+    input_tokens = estimate_source_tokens(source)
+    output_tokens = estimate_chinese_output_tokens(
+        "\n".join(item.group.source_text for item in prepared)
+    )
+    cost = estimate_cost_usd(model, input_tokens, output_tokens)
+    summary = {
+        "groups": len(prepared),
+        "words": sum(item.group.word_count for item in prepared),
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "estimated_cost_usd": cost,
+        "parse_fallbacks": sum(item.parse_fallbacks for item in prepared),
+    }
+    print("citation refresh estimate")
+    print(f"  groups: {summary['groups']}")
+    print(f"  source words: {summary['words']:,}")
+    print(f"  protected input tokens: {input_tokens:,}")
+    print(f"  output tokens: {output_tokens:,}")
+    print(f"  conservative parse fallbacks: {summary['parse_fallbacks']}")
+    if cost is None:
+        print(f"  cost: unknown pricing for model {model}")
+    else:
+        print(f"  base cost: ${cost:.6f} with {model}")
+    return summary
+
+
+def translate_citation_groups(
+    prepared: list[PreparedCitation],
+    out_dir: Path,
+    glossary: str,
+    args: argparse.Namespace,
+    *,
+    strict_cache: bool = False,
+) -> tuple[dict[str, str], dict[str, Any]]:
+    if args.citation_policy == "preserve":
+        return (
+            {item.group.id: item.group.source_text for item in prepared},
+            {
+                "refreshed": 0,
+                "cached": 0,
+                "parse_fallbacks": sum(item.parse_fallbacks for item in prepared),
+            },
+        )
+    prepared_map = {item.group.id: item for item in prepared}
+    translations: dict[str, str] = {}
+    for item in prepared:
+        if args.force and args.refresh_citations:
+            continue
+        cached = _load_citation_cache(
+            out_dir, item, args.model, args.citation_policy
+        )
+        if cached:
+            translations[item.group.id] = cached
+    pending = [item for item in prepared if item.group.id not in translations]
+    if not args.refresh_citations:
+        if strict_cache and pending:
+            raise PipelineError(
+                "Render-only mode needs valid citation caches; missing or stale groups: "
+                + ", ".join(item.group.id for item in pending[:12])
+                + (f" ({len(pending)} total)" if len(pending) > 12 else "")
+            )
+        return (
+            translations,
+            {
+                "refreshed": 0,
+                "cached": len(translations),
+                "parse_fallbacks": sum(item.parse_fallbacks for item in prepared),
+            },
+        )
+    if not pending:
+        return (
+            translations,
+            {
+                "refreshed": 0,
+                "cached": len(translations),
+                "parse_fallbacks": sum(item.parse_fallbacks for item in prepared),
+            },
+        )
+    api_key = args.api_key or os.environ.get("DEEPSEEK_API_KEY")
+    if not api_key and not args.mock:
+        raise PipelineError("Set DEEPSEEK_API_KEY or pass --api-key for citation refresh.")
+    client = (
+        DeepSeekClient(api_key, args.base_url, args.timeout, args.retries)
+        if api_key
+        else None
+    )
+    total_usage: dict[str, int] = {}
+    total_cost = 0.0
+    request_count = 0
+    refreshed = 0
+    for batch_index, target_ids in enumerate(
+        _citation_batches(pending, args.max_words, args.max_chars), start=1
+    ):
+        print(
+            f"translate citation batch {batch_index:04d}: {len(target_ids)} groups, "
+            f"{sum(prepared_map[item].group.word_count for item in target_ids)} words"
+        )
+
+        def save_partial(items: dict[str, str]) -> None:
+            for group_id, protected_translation in items.items():
+                _write_citation_cache(
+                    out_dir,
+                    prepared_map[group_id],
+                    protected_translation,
+                    args.model,
+                    args.citation_policy,
+                )
+
+        if args.mock:
+            protected_results = {
+                group_id: prepared_map[group_id].protected_source
+                for group_id in target_ids
+            }
+            usage = {
+                "prompt_tokens": estimate_source_tokens(
+                    "\n".join(protected_results.values())
+                ),
+                "completion_tokens": sum(
+                    prepared_map[group_id].group.word_count for group_id in target_ids
+                ),
+            }
+            cost = estimate_cost_usd(
+                args.model, usage["prompt_tokens"], usage["completion_tokens"]
+            )
+            requests = 0
+            save_partial(protected_results)
+        else:
+            assert client is not None
+            protected_results, usage, cost, requests = _translate_citations_with_recovery(
+                client,
+                target_ids,
+                prepared_map,
+                glossary,
+                args,
+                save_partial,
+            )
+        _add_usage(total_usage, usage)
+        total_cost += float(cost or 0)
+        request_count += requests
+        refreshed += len(protected_results)
+        translations.update(
+            {
+                group_id: _restore_protected_tokens(
+                    protected_translation,
+                    prepared_map[group_id].protected_tokens,
+                )
+                for group_id, protected_translation in protected_results.items()
+            }
+        )
+    stats = {
+        "refreshed": refreshed,
+        "cached": len(translations) - refreshed,
+        "parse_fallbacks": sum(item.parse_fallbacks for item in prepared),
+        "usage": total_usage,
+        "cost_usd": total_cost,
+        "api_request_count": request_count,
+    }
+    (out_dir / "citation_usage_summary.json").write_text(
+        json.dumps(stats, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    return translations, stats
+
+
 def translate_layout_batches(
     units: list[SemanticUnit],
     batches: list[TranslationBatch],
@@ -1265,8 +1883,13 @@ def run_preserve_layout(args: argparse.Namespace) -> int:
     units = build_semantic_units(layout)
     if not units:
         raise PipelineError("No fixed-layout semantic units were created.")
+    citation_groups = build_citation_groups(layout, units)
+    prepared_citations = prepare_citation_groups(
+        citation_groups, layout.frame_map(), args.citation_policy
+    )
     batches = build_translation_batches(units, args.max_words, args.max_chars)
     save_layout_artifacts(args.out, layout, units, batches)
+    save_citation_artifacts(args.out, citation_groups)
     (args.out / "book.en.md").write_text(source_markdown(layout), encoding="utf-8")
     image_pages = [page.number for page in layout.pages if page.image_rects]
     manifest = {
@@ -1280,6 +1903,8 @@ def run_preserve_layout(args: argparse.Namespace) -> int:
         "semantic_unit_count": len(units),
         "cross_page_unit_count": sum(1 for unit in units if unit.crosses_page),
         "batch_count": len(batches),
+        "citation_group_count": len(citation_groups),
+        "citation_policy": args.citation_policy,
         "context_before_tokens": args.context_before_tokens,
         "context_after_tokens": args.context_after_tokens,
     }
@@ -1287,17 +1912,30 @@ def run_preserve_layout(args: argparse.Namespace) -> int:
         json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
     print_layout_estimate(units, batches, args.model)
+    if args.refresh_citations:
+        print_citation_estimate(prepared_citations, args.model)
     if args.estimate_only:
         print(f"wrote fixed-layout source artifacts under: {args.out}")
         return 0
 
     glossary = read_glossary(args.glossary)
-    translations = translate_layout_batches(units, batches, args.out, glossary, args)
+    if args.render_only or args.refresh_citations:
+        translations = load_layout_translations_for_render(units, args.out, args.model)
+        print(f"loaded {len(translations)} cached body translations")
+    else:
+        translations = translate_layout_batches(units, batches, args.out, glossary, args)
+    citation_translations, citation_stats = translate_citation_groups(
+        prepared_citations,
+        args.out,
+        glossary,
+        args,
+        strict_cache=args.render_only,
+    )
     combined_path = args.out / "book.zh.md"
     combined_path.write_text(translated_markdown(units, translations), encoding="utf-8")
     print(f"wrote Chinese Markdown: {combined_path}")
     if not args.no_pdf:
-        pdf_path = args.out / "book.zh.pdf"
+        pdf_path = args.pdf_output or (args.out / "book.zh.pdf")
         report = compose_preserved_pdf(
             args.pdf,
             pdf_path,
@@ -1308,9 +1946,19 @@ def run_preserve_layout(args: argparse.Namespace) -> int:
             min_font_size=args.layout_min_font_size,
             min_font_ratio=args.layout_min_font_ratio,
             line_height=args.layout_line_height,
+            secondary_min_font_size=args.layout_secondary_min_font_size,
+            secondary_min_font_ratio=args.layout_secondary_min_font_ratio,
             complex_background_policy=args.complex_background_policy,
+            citation_groups=citation_groups,
+            citation_translations=citation_translations,
+            citation_stats=citation_stats,
         )
-        report_path = args.out / "layout_report.json"
+        report_path = (
+            pdf_path.with_suffix(".layout_report.json")
+            if args.pdf_output
+            else args.out / "layout_report.json"
+        )
+        report_path.parent.mkdir(parents=True, exist_ok=True)
         report_path.write_text(
             json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
         )
@@ -1413,14 +2061,50 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--layout-min-font-ratio",
         type=float,
-        default=0.72,
-        help="Smallest scale relative to the source font. Default: 0.72.",
+        default=0.65,
+        help="Smallest body-text scale relative to the source font. Default: 0.65.",
     )
     parser.add_argument(
         "--layout-line-height",
         type=float,
         default=1.18,
         help="Chinese line-height multiplier in preserve mode. Default: 1.18.",
+    )
+    parser.add_argument(
+        "--layout-secondary-min-font-size",
+        type=float,
+        default=5.0,
+        help="Smallest font for footnotes, references, and captions. Default: 5.",
+    )
+    parser.add_argument(
+        "--layout-secondary-min-font-ratio",
+        type=float,
+        default=0.55,
+        help="Smallest scale for footnotes, references, and captions. Default: 0.55.",
+    )
+    parser.add_argument(
+        "--citation-policy",
+        choices=("hybrid", "preserve", "translate"),
+        default="hybrid",
+        help=(
+            "Citation treatment: hybrid protects metadata, preserve keeps source citations, "
+            "translate translates broadly. Default: hybrid."
+        ),
+    )
+    parser.add_argument(
+        "--refresh-citations",
+        action="store_true",
+        help="Translate only citation groups into the separate protected citation cache.",
+    )
+    parser.add_argument(
+        "--render-only",
+        action="store_true",
+        help="Compose from valid body and citation caches without calling the API.",
+    )
+    parser.add_argument(
+        "--pdf-output",
+        type=Path,
+        help="Optional final PDF path; defaults to OUT/book.zh.pdf.",
     )
     parser.add_argument(
         "--complex-background-policy",
@@ -1480,6 +2164,22 @@ def main(argv: list[str]) -> int:
         raise PipelineError("--layout-min-font-ratio must be between 0.3 and 1.0.")
     if not 0.8 <= args.layout_line_height <= 2.0:
         raise PipelineError("--layout-line-height must be between 0.8 and 2.0.")
+    if args.layout_secondary_min_font_size <= 0:
+        raise PipelineError("--layout-secondary-min-font-size must be positive.")
+    if not 0.3 <= args.layout_secondary_min_font_ratio <= 1.0:
+        raise PipelineError("--layout-secondary-min-font-ratio must be between 0.3 and 1.0.")
+    if args.render_only and args.refresh_citations:
+        raise PipelineError("--render-only and --refresh-citations cannot be used together.")
+    if args.render_only and args.estimate_only:
+        raise PipelineError("--render-only and --estimate-only cannot be used together.")
+    if args.render_only and args.no_pdf:
+        raise PipelineError("--render-only requires PDF generation; remove --no-pdf.")
+    if args.layout != "preserve" and (
+        args.render_only or args.refresh_citations or args.pdf_output
+    ):
+        raise PipelineError(
+            "--render-only, --refresh-citations, and --pdf-output require --layout preserve."
+        )
 
     args.out.mkdir(parents=True, exist_ok=True)
     if args.layout == "preserve":

@@ -1,12 +1,22 @@
 from __future__ import annotations
 
 import json
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-from preserve_layout import SemanticUnit, TranslationBatch
-from translate_pdf import _translate_layout_with_recovery
+from preserve_layout import CitationGroup, LayoutFrame, LayoutSpan, SemanticUnit, TranslationBatch
+from translate_pdf import (
+    PreparedCitation,
+    _protected_tokens_are_valid,
+    _restore_protected_tokens,
+    _translate_citations_with_recovery,
+    _translate_layout_with_recovery,
+    load_layout_translations_for_render,
+    prepare_citation_groups,
+)
 
 
 def _unit(index: int) -> SemanticUnit:
@@ -74,6 +84,146 @@ class SingletonOnlyClient:
 
 
 class TranslationRecoveryTests(unittest.TestCase):
+    def test_hybrid_citation_protects_metadata_and_restores_exactly(self) -> None:
+        source = "- Upton, Anthony F., Finland in Crisis 1940-1941 (London, 1964)."
+        frame = LayoutFrame(
+            id="p0001-b001",
+            page=1,
+            bbox=(40, 100, 360, 130),
+            text=source,
+            lines=[source],
+            line_bboxes=[(40, 100, 360, 130)],
+            font_name="Times-Roman",
+            font_size=9,
+            color=0,
+            flags=4,
+            alignment="left",
+            rotation=0,
+            role="reference",
+            translatable=True,
+            image_overlap=0,
+            spans=[
+                LayoutSpan(
+                    text="- Upton, Anthony F., ",
+                    bbox=(40, 100, 135, 112),
+                    origin=(40, 110),
+                    font_name="Times-Roman",
+                    font_size=9,
+                    color=0,
+                    flags=4,
+                ),
+                LayoutSpan(
+                    text="Finland in Crisis 1940-1941",
+                    bbox=(135, 100, 280, 112),
+                    origin=(135, 110),
+                    font_name="Times-Italic",
+                    font_size=9,
+                    color=0,
+                    flags=6,
+                ),
+                LayoutSpan(
+                    text=" (London, 1964).",
+                    bbox=(280, 100, 360, 112),
+                    origin=(280, 110),
+                    font_name="Times-Roman",
+                    font_size=9,
+                    color=0,
+                    flags=4,
+                ),
+            ],
+        )
+        group = CitationGroup(
+            id="c0001-reference",
+            role="reference",
+            page=1,
+            frame_ids=[frame.id],
+            member_unit_ids=["u00001"],
+            source_text=source,
+            source_sha256="citation-source",
+            word_count=8,
+            char_count=len(source),
+        )
+        prepared = prepare_citation_groups([group], {frame.id: frame}, "hybrid")[0]
+        self.assertIn("Finland in Crisis", prepared.protected_source)
+        self.assertNotIn("Upton, Anthony F.", prepared.protected_source)
+        self.assertNotIn("London, 1964", prepared.protected_source)
+        translated = prepared.protected_source.replace(
+            "Finland in Crisis", "危机中的芬兰"
+        )
+        self.assertTrue(
+            _protected_tokens_are_valid(translated, prepared.protected_tokens)
+        )
+        restored = _restore_protected_tokens(translated, prepared.protected_tokens)
+        self.assertIn("Upton, Anthony F.", restored)
+        self.assertIn("(London, 1964)", restored)
+        self.assertIn("危机中的芬兰", restored)
+
+    def test_citation_recovery_retries_changed_protected_tokens(self) -> None:
+        group = CitationGroup(
+            id="c0001-reference",
+            role="reference",
+            page=1,
+            frame_ids=["p0001-b001"],
+            member_unit_ids=["u00001"],
+            source_text="Author, Title (1964).",
+            source_sha256="citation-source",
+            word_count=3,
+            char_count=21,
+        )
+        prepared = PreparedCitation(
+            group=group,
+            protected_source="⟦P0000⟧ Title ⟦P0001⟧",
+            protected_tokens={"⟦P0000⟧": "Author,", "⟦P0001⟧": "(1964)."},
+            parse_fallbacks=0,
+        )
+        client = SequenceClient(
+            [
+                _response({group.id: "作者 标题 (1964)."}, 8, 3),
+                _response(
+                    {group.id: "⟦P0000⟧ 中文标题 ⟦P0001⟧"}, 5, 2
+                ),
+            ]
+        )
+        args = _args()
+        args.citation_policy = "hybrid"
+        cached: dict[str, str] = {}
+        result, usage, _cost, requests = _translate_citations_with_recovery(
+            client,
+            [group.id],
+            {group.id: prepared},
+            "",
+            args,
+            cached.update,
+        )
+        self.assertEqual(requests, 2)
+        self.assertEqual(result, {group.id: "⟦P0000⟧ 中文标题 ⟦P0001⟧"})
+        self.assertEqual(cached, result)
+        self.assertEqual(usage["prompt_tokens"], 13)
+
+    def test_render_only_body_cache_validates_source_hash(self) -> None:
+        unit = _unit(1)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            cache_dir = root / "layout" / "translations"
+            cache_dir.mkdir(parents=True)
+            (cache_dir / f"{unit.id}.json").write_text(
+                json.dumps(
+                    {
+                        "source_sha256": unit.source_sha256,
+                        "model": "deepseek-v4-flash",
+                        "translation": "缓存译文",
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                load_layout_translations_for_render(
+                    [unit], root, "deepseek-v4-flash"
+                ),
+                {unit.id: "缓存译文"},
+            )
+
     def test_retries_only_omitted_id_and_keeps_partial_results(self) -> None:
         units = [_unit(1), _unit(2)]
         unit_map = {unit.id: unit for unit in units}

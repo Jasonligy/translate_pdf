@@ -38,6 +38,8 @@ In the default `preserve` layout mode, the pipeline writes:
 - `layout/units.json` - semantic paragraphs, including paragraphs linked across pages
 - `layout/batches/source/*.json` - sliding-window translation batches
 - `layout/translations/*.json` - resumable translations keyed by stable unit IDs
+- `layout/citations/groups.json` - page-local footnote and bibliography groups
+- `layout/citations/translations/*.json` - separately refreshable citation translations
 - `book.zh.md` - combined Chinese Markdown
 - `book.zh.pdf` - Chinese text placed on the original PDF pages
 - `layout_report.json` - overflow, complex-background, image, page, link, and bookmark checks
@@ -111,9 +113,12 @@ batch. They can be adjusted with `--context-before-tokens` and
 `--context-after-tokens`.
 
 Chinese text is fitted into linked source boxes. The compositor reduces the
-font only as far as `--layout-min-font-size` and `--layout-min-font-ratio`.
+font only as far as `--layout-min-font-size` (6 pt by default) and
+`--layout-min-font-ratio` (65% by default). Footnotes, references, and captions
+use a separate 5 pt / 55% floor and tighter line height.
 Remaining overflow is reported instead of silently clipping or moving pictures.
-Inserted Chinese text is left-aligned. Table-of-contents and figure-list pages
+Body and reference text is left-aligned; centered or right-aligned headings and
+captions keep their source alignment. Table-of-contents and figure-list pages
 are reconstructed row by row from their original line boxes, keeping nested
 indentation and preventing translated entries or page numbers from merging.
 
@@ -133,6 +138,57 @@ python translate_pdf.py book.pdf \
 
 Use `--strict-layout` to return an error when any unit overflows, is skipped,
 or fails page/image/link/bookmark validation.
+
+## Citation-Aware Translation
+
+Preserve mode detects raised numeric citation markers, footnotes, bibliography
+entries, repeated bibliography headers, and hanging indents. Superscript markers
+are protected from translation and rendered at about 65% of the body size.
+
+The default citation policy is `hybrid`: author names, journals, publication
+data, years, page ranges, URLs, and citation markers are protected exactly while
+titles and explanatory prose are translated. If a citation cannot be parsed
+confidently, the complete source citation is retained and counted as
+`citation_parse_fallback` in the layout report. Other policies are available:
+
+```bash
+python translate_pdf.py book.pdf --out output/book-zh \
+  --citation-policy preserve
+
+python translate_pdf.py book.pdf --out output/book-zh \
+  --citation-policy translate
+```
+
+Citation translations use a separate cache, so existing body translations do
+not need to be regenerated. Estimate citation-only API usage first:
+
+```bash
+python translate_pdf.py book.pdf --out output/book-zh \
+  --refresh-citations --estimate-only
+```
+
+Then selectively refresh citations and write a candidate without replacing the
+current PDF:
+
+```bash
+python translate_pdf.py book.pdf --out output/book-zh \
+  --refresh-citations \
+  --pdf-output output/book-zh/book.zh.citation-aware.pdf
+```
+
+Once valid body and citation caches exist, PDF composition needs no API key:
+
+```bash
+python translate_pdf.py book.pdf --out output/book-zh \
+  --render-only \
+  --pdf-output output/book-zh/book.zh.citation-aware.pdf
+```
+
+When `--pdf-output` is used, the report is written beside it using the suffix
+`.layout_report.json`. The report includes counts by role, citation refresh and
+fallback counts, recovered false-background regions, genuine image skips,
+smallest rendered font, page-local reflow recoveries, preserved complex-layout
+pages, and remaining overflow.
 
 ## Model Choice
 
