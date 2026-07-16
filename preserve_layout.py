@@ -1465,17 +1465,17 @@ def _mixed_running_header(
     number_span = number_spans[0]
     heading_span = heading_spans[0]
     heading_text = heading_span.text.strip()
-    if not (
-        REFERENCE_HEADING_RE.match(heading_text)
-        or INDEX_HEADING_RE.match(heading_text)
-    ):
+    if len(heading_text) > 180:
         return None
     if abs(number_span.origin[1] - heading_span.origin[1]) > max(
         1.5, frame.font_size * 0.2
     ):
         return None
     heading_center = (heading_span.bbox[0] + heading_span.bbox[2]) / 2
-    if abs(heading_center - page_width / 2) > page_width * 0.12:
+    number_center = (number_span.bbox[0] + number_span.bbox[2]) / 2
+    if page_width * 0.28 < number_center < page_width * 0.72:
+        return None
+    if abs(heading_center - page_width / 2) > page_width * 0.18:
         return None
     return {
         "number_span": number_span,
@@ -1488,20 +1488,77 @@ def _mixed_running_header(
 def _running_heading_translation(
     translation: str, page_number: str
 ) -> str | None:
-    first_line = next(
-        (line.strip() for line in translation.splitlines() if line.strip()), ""
+    number_pattern = re.compile(
+        rf"(?<!\d){re.escape(page_number)}(?!\d)"
     )
-    if not first_line or REFERENCE_ENTRY_RE.match(first_line):
-        return None
-    candidate = re.sub(
-        rf"(?<!\d){re.escape(page_number)}(?!\d)", " ", first_line
+
+    def normalize_candidate(value: str) -> str | None:
+        candidate = WHITESPACE_RE.sub(" ", value).strip(" .,:;|–—-")
+        if not candidate or len(candidate) > 80:
+            return None
+        if REFERENCE_ENTRY_RE.match(candidate) or URL_RE.search(candidate):
+            return None
+        if re.search(r"\b(?:18|19|20)\d{2}\b", candidate):
+            return None
+        return candidate
+
+    matches = [
+        match
+        for match in number_pattern.finditer(translation)
+        if len(translation) - match.start() <= 100
+    ]
+    for match in reversed(matches):
+        suffix_line = translation[match.end() :].split("\n", 1)[0]
+        suffix = normalize_candidate(suffix_line)
+        if suffix:
+            return suffix
+
+    nonempty_lines = [line.strip() for line in translation.splitlines() if line.strip()]
+    edge_lines = list(dict.fromkeys(nonempty_lines[:1] + nonempty_lines[-1:]))
+    for line in edge_lines:
+        if len(line) > 100 or number_pattern.search(line) is None:
+            continue
+        candidate = normalize_candidate(number_pattern.sub(" ", line))
+        if candidate:
+            return candidate
+    return None
+
+
+def _strip_running_header_suffix(
+    translation: str,
+    header: dict[str, Any],
+    heading_translation: str,
+) -> tuple[str, bool]:
+    page_number = header["number_span"].text.strip()
+    headings = list(
+        dict.fromkeys(
+            value.strip()
+            for value in (heading_translation, header["heading_text"])
+            if value.strip()
+        )
     )
-    candidate = WHITESPACE_RE.sub(" ", candidate).strip(" .,:;|–—-")
-    if not candidate or len(candidate) > 80:
+    for heading in headings:
+        number = re.escape(page_number)
+        title = re.escape(heading).replace(r"\ ", r"\s+")
+        suffix = re.compile(
+            rf"(?:{number}\s*{title}|{title}\s*{number})[\s。．.]*$",
+            re.IGNORECASE,
+        )
+        stripped, count = suffix.subn("", translation.rstrip())
+        if count:
+            return stripped.rstrip(), True
+    return translation, False
+
+
+def _header_only_running_heading_translation(
+    translation: str, page_number: str
+) -> str | None:
+    compact = WHITESPACE_RE.sub(" ", translation).strip()
+    if not compact or len(compact) > 100:
         return None
-    if URL_RE.search(candidate) or re.search(r"\b(?:18|19|20)\d{2}\b", candidate):
+    if not re.search(rf"(?<!\d){re.escape(page_number)}(?!\d)", compact):
         return None
-    return candidate
+    return _running_heading_translation(compact, page_number)
 
 
 def _fit_running_header(
@@ -1515,6 +1572,7 @@ def _fit_running_header(
     font_file: str | None,
     line_height: float,
 ) -> list[dict[str, Any]] | None:
+    header_line_height = min(1.0, line_height)
     specs = [
         (header["number_span"], header["number_span"].text.strip(), "page_number", "left"),
         (header["heading_span"], heading_translation, "heading", "center"),
@@ -1543,7 +1601,7 @@ def _fit_running_header(
             min_font_ratio,
             font_name,
             font_file,
-            line_height,
+            header_line_height,
         )
         if remaining:
             if role != "heading" or text == header["heading_text"]:
@@ -1561,11 +1619,18 @@ def _fit_running_header(
                 min_font_ratio,
                 font_name,
                 font_file,
-                line_height,
+                header_line_height,
             )
             if remaining:
                 return None
-        planned.extend({"frame": virtual_frame, "segment": segment} for segment in segments)
+        planned.extend(
+            {
+                "frame": virtual_frame,
+                "segment": segment,
+                "line_height": header_line_height,
+            }
+            for segment in segments
+        )
     return planned
 
 
@@ -1802,6 +1867,7 @@ def compose_preserved_pdf(
     if complex_background_policy not in {"skip", "fill"}:
         raise LayoutError("complex_background_policy must be 'skip' or 'fill'.")
     frame_map = layout.frame_map()
+    translations = dict(translations)
     resolved_font = resolve_cjk_font(font_path)
     font_name = "layout-cjk"
     font_file = str(resolved_font)
@@ -1862,27 +1928,64 @@ def compose_preserved_pdf(
         active_citation_groups = [
             group for group in citation_groups if citation_translations.get(group.id)
         ]
-        mixed_headers: dict[str, dict[str, Any]] = {}
+        running_headers: dict[str, dict[str, Any]] = {}
         translated_heading_candidates: dict[str, list[str]] = {}
-        page_sizes = {
-            page.number: (page.width, page.height) for page in layout.pages
-        }
-        for group in active_citation_groups:
-            if not group.frame_ids:
+        for page in layout.pages:
+            for frame in page.frames:
+                mixed_header = _mixed_running_header(
+                    frame, page.width, page.height
+                )
+                if mixed_header is None:
+                    continue
+                running_headers[frame.id] = mixed_header
+        realigned_followup_by_owner: dict[str, str] = {}
+        realigned_followup_units: set[str] = set()
+        for frame_id, mixed_header in running_headers.items():
+            owner_id = unit_for_frame.get(frame_id)
+            if owner_id is None:
                 continue
-            first_frame = frame_map[group.frame_ids[0]]
-            page_width, page_height = page_sizes[group.page]
-            mixed_header = _mixed_running_header(
-                first_frame, page_width, page_height
+            owner_index = unit_indexes[owner_id]
+            if owner_index + 1 >= len(units):
+                continue
+            next_unit = units[owner_index + 1]
+            if next_unit.pages != [frame_map[frame_id].page]:
+                continue
+            page_number = mixed_header["number_span"].text.strip()
+            heading_candidate = _header_only_running_heading_translation(
+                translations.get(next_unit.id, ""), page_number
             )
-            if mixed_header is None:
+            if heading_candidate is None:
                 continue
-            mixed_headers[group.id] = mixed_header
-            unit_id = unit_for_frame.get(first_frame.id)
+            translated_heading_candidates.setdefault(
+                mixed_header["key"], []
+            ).append(heading_candidate)
+            next_frames = [frame_map[item] for item in next_unit.frame_ids]
+            if (
+                len(units_by_id[owner_id].pages) < 2
+                or not next_frames
+                or not all(frame.role == "body" for frame in next_frames)
+            ):
+                continue
+            realigned_followup_by_owner[owner_id] = next_unit.id
+            realigned_followup_units.add(next_unit.id)
+        running_header_translation_realignments = len(realigned_followup_by_owner)
+
+        for frame_id, mixed_header in running_headers.items():
+            unit_id = unit_for_frame.get(frame_id)
+            unit_translation = translations.get(unit_id, "") if unit_id else ""
             candidate = _running_heading_translation(
-                translations.get(unit_id, "") if unit_id else "",
+                unit_translation,
                 mixed_header["number_span"].text.strip(),
             )
+            if (
+                candidate is None
+                and unit_id is not None
+                and units_by_id[unit_id].frame_ids == [frame_id]
+            ):
+                page_number = mixed_header["number_span"].text.strip()
+                candidate = _running_heading_translation(
+                    f"{unit_translation} {page_number}", page_number
+                )
             if candidate:
                 translated_heading_candidates.setdefault(
                     mixed_header["key"], []
@@ -1891,6 +1994,30 @@ def compose_preserved_pdf(
             key: Counter(candidates).most_common(1)[0][0]
             for key, candidates in translated_heading_candidates.items()
         }
+        planned_running_header_frames: set[str] = set()
+        for frame_id, mixed_header in running_headers.items():
+            frame = frame_map[frame_id]
+            if frame.page in preserved_layout_pages:
+                continue
+            heading_translation = translated_running_headings.get(
+                mixed_header["key"], mixed_header["heading_text"]
+            )
+            header_plan = _fit_running_header(
+                document,
+                frame,
+                mixed_header,
+                heading_translation,
+                min_font_size,
+                min_font_ratio,
+                font_name,
+                font_file,
+                line_height,
+            )
+            if header_plan is None:
+                continue
+            running_header_plans.extend(header_plan)
+            planned_running_header_frames.add(frame_id)
+            replaced_frames.add(frame_id)
         citation_reserved_frames = {
             frame_id for group in active_citation_groups for frame_id in group.frame_ids
         }
@@ -1899,29 +2026,15 @@ def compose_preserved_pdf(
                 continue
             frames = [frame_map[frame_id] for frame_id in group.frame_ids]
             citation_translation = citation_translations[group.id]
-            mixed_header = mixed_headers.get(group.id)
-            header_plan: list[dict[str, Any]] | None = None
-            if mixed_header is not None:
-                heading_translation = translated_running_headings.get(
-                    mixed_header["key"], mixed_header["heading_text"]
-                )
-                header_plan = _fit_running_header(
-                    document,
-                    frames[0],
-                    mixed_header,
-                    heading_translation,
-                    min_font_size,
-                    min_font_ratio,
-                    font_name,
-                    font_file,
-                    line_height,
-                )
+            mixed_header = running_headers.get(frames[0].id) if frames else None
+            if (
+                mixed_header is not None
+                and frames[0].id in planned_running_header_frames
+            ):
                 translated_lines = citation_translation.splitlines()
-                if header_plan is not None and len(frames) > 1 and len(translated_lines) > 1:
+                if len(frames) > 1 and len(translated_lines) > 1:
                     frames = frames[1:]
                     citation_translation = "\n".join(translated_lines[1:]).strip()
-                else:
-                    header_plan = None
             complex_frames = [
                 frame
                 for frame in frames
@@ -1973,16 +2086,18 @@ def compose_preserved_pdf(
                     "member_unit_ids": group.member_unit_ids,
                 }
             )
-            if header_plan is not None:
-                running_header_plans.extend(header_plan)
             citation_plans.append(group_plan)
             replaced_frames.update(group.frame_ids)
 
         overflow_candidates: dict[str, dict[str, Any]] = {}
+        running_header_suffixes_stripped = 0
 
         for unit in units:
             translation = (translations.get(unit.id) or "").strip()
             frames = [frame_map[frame_id] for frame_id in unit.frame_ids]
+            if unit.id in realigned_followup_units:
+                continue
+            planned_unit_ids = [unit.id]
             if any(page in preserved_layout_pages for page in unit.pages):
                 continue
             reserved = [frame.id for frame in frames if frame.id in citation_reserved_frames]
@@ -2001,41 +2116,57 @@ def compose_preserved_pdf(
             if not translation:
                 issues.append({"unit_id": unit.id, "type": "missing_translation", "pages": unit.pages})
                 continue
-            if len(frames) == 1:
-                page_width, page_height = page_sizes[frames[0].page]
-                mixed_header = _mixed_running_header(
-                    frames[0], page_width, page_height
-                )
-                if mixed_header is not None:
-                    heading_translation = _running_heading_translation(
-                        translation,
-                        mixed_header["number_span"].text.strip(),
+            unit_running_headers = [
+                frame
+                for frame in frames
+                if frame.id in planned_running_header_frames
+            ]
+            if unit_running_headers:
+                for header_frame in unit_running_headers:
+                    mixed_header = running_headers[header_frame.id]
+                    heading_translation = translated_running_headings.get(
+                        mixed_header["key"], mixed_header["heading_text"]
                     )
-                    if heading_translation:
-                        header_plan = _fit_running_header(
-                            document,
-                            frames[0],
-                            mixed_header,
-                            heading_translation,
-                            min_font_size,
-                            min_font_ratio,
-                            font_name,
-                            font_file,
-                            line_height,
-                        )
-                        if header_plan is not None:
-                            running_header_plans.extend(header_plan)
-                            plan_by_unit[unit.id] = {
-                                "unit_id": unit.id,
-                                "unit_ids": [unit.id],
-                                "pages": unit.pages,
-                                "scale": 1.0,
-                                "segments": [],
-                                "line_height": line_height,
-                                "page_local_reflow": False,
-                                "running_header": True,
-                            }
-                            continue
+                    translation, stripped = _strip_running_header_suffix(
+                        translation, mixed_header, heading_translation
+                    )
+                    running_header_suffixes_stripped += int(stripped)
+                frames = [
+                    frame
+                    for frame in frames
+                    if frame.id not in planned_running_header_frames
+                ]
+                followup_id = realigned_followup_by_owner.get(unit.id)
+                if followup_id is not None:
+                    frames.extend(
+                        frame_map[frame_id]
+                        for frame_id in units_by_id[followup_id].frame_ids
+                    )
+                    planned_unit_ids.append(followup_id)
+                if not frames:
+                    plan_by_unit[unit.id] = {
+                        "unit_id": unit.id,
+                        "unit_ids": planned_unit_ids,
+                        "pages": unit.pages,
+                        "scale": 1.0,
+                        "segments": [],
+                        "line_height": line_height,
+                        "page_local_reflow": False,
+                        "running_header": True,
+                    }
+                    continue
+                if not translation:
+                    plan_by_unit[unit.id] = {
+                        "unit_id": unit.id,
+                        "unit_ids": planned_unit_ids,
+                        "pages": unit.pages,
+                        "scale": 1.0,
+                        "segments": [],
+                        "line_height": line_height,
+                        "page_local_reflow": False,
+                        "running_header_suffix_only": True,
+                    }
+                    continue
             complex_frame_objects = [
                 frame for frame in frames if backgrounds[frame.id]["complex"]
             ]
@@ -2102,7 +2233,7 @@ def compose_preserved_pdf(
                 _assign_citation_markers(segments, markers)
             plan_by_unit[unit.id] = {
                 "unit_id": unit.id,
-                "unit_ids": [unit.id],
+                "unit_ids": planned_unit_ids,
                 "pages": unit.pages,
                 "scale": round(scale, 4),
                 "segments": segments,
@@ -2244,7 +2375,7 @@ def compose_preserved_pdf(
                 item["segment"],
                 font_name,
                 font_file,
-                line_height,
+                float(item["line_height"]),
             )
 
         _restore_links(document, saved_links)
@@ -2309,7 +2440,10 @@ def compose_preserved_pdf(
         "role_counts": role_counts,
         "citation_group_count": len(citation_groups),
         "citation_groups_rendered": len(citation_plans),
-        "running_headers_recovered": len(running_header_plans) // 2,
+        "running_header_frames_detected": len(running_headers),
+        "running_headers_recovered": len(planned_running_header_frames),
+        "running_header_suffixes_stripped": running_header_suffixes_stripped,
+        "running_header_translation_realignments": running_header_translation_realignments,
         "citation_groups_refreshed": int(citation_stats.get("refreshed", 0)),
         "citation_parse_fallbacks": int(citation_stats.get("parse_fallbacks", 0)),
         "false_background_recoveries": false_background_recoveries,

@@ -193,7 +193,156 @@ def _make_citation_pdf(path: Path) -> None:
     document.close()
 
 
+def _make_running_header_pdf(path: Path) -> None:
+    document = fitz.open()
+    first = document.new_page(width=400, height=600)
+    first.insert_textbox(
+        fitz.Rect(45, 455, 355, 545),
+        "After a long discussion the unfinished sentence continues",
+        fontname="Times-Roman",
+        fontsize=11,
+    )
+
+    second = document.new_page(width=400, height=600)
+    second.insert_text(
+        fitz.Point(45, 70), "2", fontname="Times-Roman", fontsize=10
+    )
+    heading = "CHAPTER TITLE"
+    heading_width = fitz.get_text_length(
+        heading, fontname="Times-Roman", fontsize=10
+    )
+    second.insert_text(
+        fitz.Point((400 - heading_width) / 2, 70),
+        heading,
+        fontname="Times-Roman",
+        fontsize=10,
+    )
+    second.insert_textbox(
+        fitz.Rect(45, 105, 355, 190),
+        "on the next page and ends here.",
+        fontname="Times-Roman",
+        fontsize=11,
+    )
+    document.save(path)
+    document.close()
+
+
 class PreserveLayoutTests(unittest.TestCase):
+    def test_running_header_shifted_into_next_body_unit_is_realigned(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            source = root / "shifted-running-header.pdf"
+            output = root / "shifted-running-header-translated.pdf"
+            _make_running_header_pdf(source)
+
+            layout = extract_layout(source)
+            units = build_semantic_units(layout)
+            header_frame = next(
+                frame
+                for frame in layout.pages[1].frames
+                if "CHAPTER TITLE" in frame.text
+            )
+            owner = next(unit for unit in units if header_frame.id in unit.frame_ids)
+            next_unit = units[units.index(owner) + 1]
+            translations = {
+                unit.id: "补充译文。" for unit in units
+            }
+            translations[owner.id] = (
+                "经过长时间讨论，未完的句子继续。尽管相隔很远，他们仍通过信件保持联系，"
+                "这个句子最终在下一页结束。"
+            )
+            translations[next_unit.id] = "章节标题 2"
+
+            report = compose_preserved_pdf(
+                source, output, layout, units, translations
+            )
+            self.assertEqual(report["issue_count"], 0)
+            self.assertEqual(report["running_header_translation_realignments"], 1)
+
+            with fitz.open(output) as rendered:
+                self.assertIn("未完的句子继续", rendered[0].get_text())
+                self.assertNotIn("最终在下一页结束", rendered[0].get_text())
+                second_text = rendered[1].get_text()
+                self.assertIn("章节标题", second_text)
+                self.assertIn("最终在下一页结束", second_text)
+                self.assertEqual(second_text.count("章节标题"), 1)
+
+    def test_running_header_is_removed_from_cross_page_body_flow(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            source = root / "running-header.pdf"
+            output = root / "running-header-translated.pdf"
+            _make_running_header_pdf(source)
+
+            layout = extract_layout(source)
+            units = build_semantic_units(layout)
+            header_frame = next(
+                frame
+                for frame in layout.pages[1].frames
+                if "CHAPTER TITLE" in frame.text
+            )
+            header_unit = next(
+                unit for unit in units if header_frame.id in unit.frame_ids
+            )
+            self.assertTrue(header_unit.crosses_page)
+
+            translations = {}
+            for unit in units:
+                if unit.id == header_unit.id:
+                    translations[unit.id] = "经过长时间讨论，未完的句子继续。2 章节标题"
+                elif "on the next page" in unit.source_text:
+                    translations[unit.id] = "句子在下一页结束。"
+                else:
+                    translations[unit.id] = "章节标题"
+
+            report = compose_preserved_pdf(
+                source, output, layout, units, translations
+            )
+            self.assertEqual(report["issue_count"], 0)
+            self.assertEqual(report["running_header_frames_detected"], 1)
+            self.assertEqual(report["running_headers_recovered"], 1)
+            self.assertEqual(report["running_header_suffixes_stripped"], 1)
+
+            with fitz.open(output) as rendered:
+                first_text = rendered[0].get_text()
+                self.assertIn("未完的句子继续", first_text)
+                self.assertNotIn("章节标题", first_text)
+
+                lines = [
+                    line
+                    for block in rendered[1].get_text("dict", sort=True)["blocks"]
+                    if block.get("type") == 0
+                    for line in block.get("lines", [])
+                ]
+                heading_line = next(
+                    line
+                    for line in lines
+                    if "章节标题"
+                    in "".join(span.get("text", "") for span in line.get("spans", []))
+                )
+                page_number_line = next(
+                    line
+                    for line in lines
+                    if "".join(
+                        span.get("text", "") for span in line.get("spans", [])
+                    ).strip()
+                    == "2"
+                )
+                heading_center = (
+                    heading_line["bbox"][0] + heading_line["bbox"][2]
+                ) / 2
+                self.assertAlmostEqual(
+                    heading_center, rendered[1].rect.width / 2, delta=8
+                )
+                self.assertLess(page_number_line["bbox"][0], 100)
+                self.assertTrue(
+                    all(
+                        6.0 <= float(span["size"]) <= 10.1
+                        for line in (heading_line, page_number_line)
+                        for span in line.get("spans", [])
+                    )
+                )
+
     def test_citation_roles_superscripts_grouping_and_rich_rendering(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
