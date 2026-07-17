@@ -190,6 +190,27 @@ fallback counts, recovered false-background regions, genuine image skips,
 smallest rendered font, page-local reflow recoveries, preserved complex-layout
 pages, and remaining overflow.
 
+## Client Issue Sheet
+
+After a preserve-layout run, generate a client-facing issue sheet from
+`layout_report.json`:
+
+```bash
+.venv/bin/python -B generate_issue_sheet.py output/book-zh
+```
+
+This writes:
+
+- `client_issue_sheet.md` - readable issue report
+- `client_issue_sheet.html` - printable/shareable report
+- `client_issue_sheet.pdf` - client-facing issue document
+- `client_issue_sheet.csv` - spreadsheet tracker
+
+The sheet includes page, section, source text, full translation, rendered text,
+omitted/remaining text, frame details, severity, QA flags, and recommended
+actions. It also flags likely source/target alignment risks such as mismatched
+figure or chapter numbers.
+
 ## Model Choice
 
 Default, cheapest:

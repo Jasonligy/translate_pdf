@@ -14,7 +14,14 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 import numpy as np
-import pymupdf as fitz
+
+try:
+    import pymupdf as fitz
+except ImportError:  # PyMuPDF versions before 1.24 use the old import name.
+    try:
+        import fitz  # type: ignore[no-redef]
+    except ImportError as exc:  # pragma: no cover - depends on local env
+        raise RuntimeError("PyMuPDF is required; run: .venv/bin/pip install -r requirements.txt") from exc
 
 
 LAYOUT_SCHEMA_VERSION = 4
