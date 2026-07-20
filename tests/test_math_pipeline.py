@@ -31,6 +31,9 @@ from preserve_layout import (
 )
 from translate_math_pdf import (
     _compact_pdf_copy,
+    _dense_body_overlap_pages,
+    _expand_body_frames_into_page_margins,
+    _math_render_units_with_overlap_reflow,
     _math_rich_html,
     _standalone_formula_clip_rects,
     _translate_math_with_recovery,
@@ -385,6 +388,155 @@ class MathProtectionTests(unittest.TestCase):
         self.assertEqual(len(rects), 2)
         self.assertTrue(all(rect.width < 70 for rect in rects))
         self.assertFalse(any(rect.x0 < 150 and rect.x1 > 400 for rect in rects))
+
+    def test_body_margin_expansion_widens_body_frames_only(self) -> None:
+        body = _frame("p0001-b001", "A body paragraph.")
+        body.bbox = (100, 120, 400, 150)
+        body.line_bboxes = [body.bbox]
+        header = _frame("p0001-b002", "2.1 Header")
+        header.bbox = (250, 60, 340, 74)
+        header.line_bboxes = [header.bbox]
+        formula = _frame(
+            "p0001-b003",
+            "x = y",
+            spans=[_span("x = y", "STIXTwoMath", 220, 260)],
+        )
+        formula.role = "formula"
+        formula.translatable = False
+        layout = _layout([body, header, formula])
+
+        stats = _expand_body_frames_into_page_margins(layout, 30, 54)
+
+        self.assertEqual(stats["expanded_frames"], 1)
+        self.assertEqual(body.bbox, (70, 120, 430, 150))
+        self.assertEqual(body.line_bboxes, [(70, 120, 430, 150)])
+        self.assertEqual(header.bbox, (250, 60, 340, 74))
+        self.assertEqual(formula.bbox, (50, 90, 400, 125))
+
+    def test_dense_body_overlap_pages_detects_repeated_overlaps(self) -> None:
+        frames = []
+        for index in range(11):
+            frame = _frame(f"p0001-b{index:03d}", f"body {index}")
+            y0 = 120 + index * 12
+            frame.bbox = (100, y0, 430, y0 + 20)
+            frame.line_bboxes = [frame.bbox]
+            frames.append(frame)
+        layout = _layout(frames)
+
+        self.assertEqual(_dense_body_overlap_pages(layout), {1})
+
+    def test_dense_body_overlap_pages_skips_formula_heavy_pages(self) -> None:
+        frames = []
+        for index in range(11):
+            frame = _frame(f"p0001-b{index:03d}", f"body {index}")
+            y0 = 120 + index * 12
+            frame.bbox = (100, y0, 430, y0 + 20)
+            frame.line_bboxes = [frame.bbox]
+            frames.append(frame)
+        for index in range(13):
+            frame = _frame(f"p0001-f{index:03d}", f"x_{index} = y")
+            frame.role = "formula"
+            frame.translatable = False
+            frame.bbox = (180, 180 + index * 18, 360, 190 + index * 18)
+            frame.line_bboxes = [frame.bbox]
+            frames.append(frame)
+        layout = _layout(frames)
+
+        self.assertEqual(_dense_body_overlap_pages(layout), set())
+
+    def test_dense_overlap_reflow_merges_overlapping_pairs(self) -> None:
+        first = _frame("p0001-b001", "First substantial text")
+        first.bbox = (100, 120, 430, 150)
+        first.line_bboxes = [first.bbox]
+        second = _frame("p0001-b002", "Second substantial text")
+        second.bbox = (100, 142, 430, 172)
+        second.line_bboxes = [second.bbox]
+        layout = _layout([first, second])
+        units = [
+            SemanticUnit(
+                id="u00001",
+                frame_ids=[first.id],
+                pages=[1],
+                source_text="First substantial text",
+                source_sha256="source-1",
+                word_count=3,
+                char_count=22,
+                crosses_page=False,
+            ),
+            SemanticUnit(
+                id="u00002",
+                frame_ids=[second.id],
+                pages=[1],
+                source_text="Second substantial text",
+                source_sha256="source-2",
+                word_count=3,
+                char_count=23,
+                crosses_page=False,
+            ),
+        ]
+
+        with mock.patch(
+            "translate_math_pdf._dense_body_overlap_pages", return_value={1}
+        ):
+            render_units, render_translations, stats = (
+                _math_render_units_with_overlap_reflow(
+                    layout,
+                    units,
+                    {"u00001": "第一", "u00002": "第二"},
+                    dense_overlap_reflow=True,
+                )
+            )
+
+        self.assertEqual(stats["merged_overlap_clusters"], 1)
+        self.assertEqual(stats["merged_overlap_units"], 2)
+        self.assertEqual([unit.id for unit in render_units], ["mathflow_u00001_u00002"])
+        self.assertEqual(render_translations["mathflow_u00001_u00002"], "第一\n\n第二")
+
+    def test_dense_overlap_reflow_skips_tiny_overlapping_pairs(self) -> None:
+        first = _frame("p0001-b001", "Longer line")
+        first.bbox = (100, 120, 430, 150)
+        first.line_bboxes = [first.bbox]
+        second = _frame("p0001-b002", "(o).")
+        second.bbox = (170, 122, 190, 138)
+        second.line_bboxes = [second.bbox]
+        layout = _layout([first, second])
+        units = [
+            SemanticUnit(
+                id="u00001",
+                frame_ids=[first.id],
+                pages=[1],
+                source_text="Longer line",
+                source_sha256="source-1",
+                word_count=2,
+                char_count=18,
+                crosses_page=False,
+            ),
+            SemanticUnit(
+                id="u00002",
+                frame_ids=[second.id],
+                pages=[1],
+                source_text="(o).",
+                source_sha256="source-2",
+                word_count=1,
+                char_count=4,
+                crosses_page=False,
+            ),
+        ]
+
+        with mock.patch(
+            "translate_math_pdf._dense_body_overlap_pages", return_value={1}
+        ):
+            render_units, _render_translations, stats = (
+                _math_render_units_with_overlap_reflow(
+                    layout,
+                    units,
+                    {"u00001": "较长一行", "u00002": "(o)。"},
+                    dense_overlap_reflow=True,
+                )
+            )
+
+        self.assertEqual(stats["merged_overlap_clusters"], 0)
+        self.assertEqual([unit.id for unit in render_units], ["u00001", "u00002"])
 
     def test_different_text_line_baselines_are_not_superscripts(self) -> None:
         spans = [

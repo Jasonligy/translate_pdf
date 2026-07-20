@@ -15,6 +15,7 @@ from preserve_layout import (
     compose_preserved_pdf,
     citation_markers,
     extract_layout,
+    pre_subset_layout_font,
     select_context_after,
     select_context_before,
 )
@@ -228,6 +229,29 @@ def _make_running_header_pdf(path: Path) -> None:
 
 
 class PreserveLayoutTests(unittest.TestCase):
+    def test_pre_subset_layout_font_preserves_required_tables(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            from fontTools.ttLib import TTFont
+
+            render_font, stats = pre_subset_layout_font(
+                None,
+                Path(temp_dir),
+                ["这是用于验证字体子集的中文。", "An embedded-font çheck."],
+            )
+
+            self.assertTrue(stats["enabled"], stats.get("reason"))
+            self.assertTrue(render_font.exists())
+            self.assertEqual(
+                stats["selection"]["method"], "best-character-coverage"
+            )
+            self.assertLessEqual(
+                stats["render_size_bytes"], stats["source_size_bytes"]
+            )
+            self.assertGreater(stats["requested_character_count"], 20)
+            with TTFont(render_font, lazy=True) as font:
+                self.assertIn("post", font)
+                self.assertIn(ord("中"), font.getBestCmap())
+
     def test_running_header_shifted_into_next_body_unit_is_realigned(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)

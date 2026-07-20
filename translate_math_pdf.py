@@ -812,11 +812,13 @@ def _math_render_units_with_overlap_reflow(
     layout: layout_base.LayoutDocument,
     units: list[layout_base.SemanticUnit],
     translations: dict[str, str],
+    dense_overlap_reflow: bool = False,
 ) -> tuple[list[layout_base.SemanticUnit], dict[str, str], dict[str, Any]]:
     """Merge math-extraction overlap clusters into one render-only flow box."""
 
     frame_map = layout.frame_map()
     anchors_by_page: dict[int, list[layout_base.LayoutFrame]] = {}
+    dense_pages = _dense_body_overlap_pages(layout) if dense_overlap_reflow else set()
     for page in layout.pages:
         anchors = [
             frame
@@ -825,11 +827,12 @@ def _math_render_units_with_overlap_reflow(
         ]
         if anchors:
             anchors_by_page[page.number] = anchors
-    if not anchors_by_page:
+    if not anchors_by_page and not dense_pages:
         return units, translations, {
             "merged_overlap_clusters": 0,
             "merged_overlap_units": 0,
             "merged_overlap_pages": [],
+            "dense_overlap_pages": [],
         }
 
     clusters_by_first: dict[str, list[layout_base.SemanticUnit]] = {}
@@ -838,7 +841,8 @@ def _math_render_units_with_overlap_reflow(
 
     for page in layout.pages:
         anchors = anchors_by_page.get(page.number)
-        if not anchors:
+        dense_page = page.number in dense_pages
+        if not anchors and not dense_page:
             continue
         candidates = [
             unit
@@ -891,9 +895,14 @@ def _math_render_units_with_overlap_reflow(
                 ]
                 cluster_bbox = _bbox_union(cluster_frames)
                 index += 1
-            if len(cluster) < 3:
+            min_cluster_size = 2 if dense_page else 3
+            if len(cluster) < min_cluster_size:
                 continue
-            if not any(
+            if dense_page and len(cluster) == 2 and any(
+                member.char_count <= 12 for member in cluster
+            ):
+                continue
+            if not dense_page and not any(
                 _unit_vertical_overlap(cluster_bbox, anchor.bbox) > 0.0
                 or _vertical_gap(cluster_bbox, anchor.bbox)
                 <= max(8.0, anchor.font_size * 1.2)
@@ -910,6 +919,7 @@ def _math_render_units_with_overlap_reflow(
             "merged_overlap_clusters": 0,
             "merged_overlap_units": 0,
             "merged_overlap_pages": [],
+            "dense_overlap_pages": sorted(dense_pages),
         }
 
     render_units: list[layout_base.SemanticUnit] = []
@@ -972,6 +982,95 @@ def _math_render_units_with_overlap_reflow(
             len(cluster) for cluster in clusters_by_first.values()
         ),
         "merged_overlap_pages": sorted(pages),
+        "dense_overlap_pages": sorted(dense_pages),
+    }
+
+
+def _dense_body_overlap_pages(layout: layout_base.LayoutDocument) -> set[int]:
+    pages: set[int] = set()
+    for page in layout.pages:
+        formula_count = sum(1 for frame in page.frames if frame.role == "formula")
+        frames = [
+            frame
+            for frame in page.frames
+            if frame.role == "body"
+            and frame.translatable
+            and frame.rotation == 0
+            and frame.text.strip()
+            and frame.bbox[1] > page.height * 0.10
+            and frame.bbox[3] < page.height * 0.94
+        ]
+        if formula_count > max(12, len(frames) * 0.60):
+            continue
+        frames.sort(key=lambda frame: (frame.bbox[1], frame.bbox[0]))
+        overlap_count = 0
+        overlap_total = 0.0
+        for first, second in zip(frames, frames[1:]):
+            vertical_overlap = _unit_vertical_overlap(first.bbox, second.bbox)
+            horizontal_overlap = _unit_horizontal_overlap_ratio(
+                first.bbox, second.bbox
+            )
+            if vertical_overlap >= 3.0 and horizontal_overlap >= 0.45:
+                overlap_count += 1
+                overlap_total += vertical_overlap
+        if overlap_count >= 10 or overlap_total >= 160.0:
+            pages.add(page.number)
+    return pages
+
+
+def _expand_body_frames_into_page_margins(
+    layout: layout_base.LayoutDocument,
+    expansion_points: float,
+    min_page_margin: float,
+) -> dict[str, Any]:
+    """Widen body render boxes into page margins without changing font size."""
+
+    if expansion_points <= 0:
+        return {
+            "enabled": False,
+            "expansion_points": 0,
+            "min_page_margin": min_page_margin,
+            "expanded_frames": 0,
+            "expanded_pages": [],
+        }
+    expanded_frames = 0
+    expanded_pages: set[int] = set()
+    for page in layout.pages:
+        left_limit = max(0.0, min_page_margin)
+        right_limit = max(left_limit + 1.0, page.width - min_page_margin)
+        for frame in page.frames:
+            if (
+                frame.role != "body"
+                or not frame.translatable
+                or frame.rotation != 0
+                or not frame.text.strip()
+                or frame.bbox[1] < page.height * 0.10
+                or frame.bbox[3] > page.height * 0.94
+            ):
+                continue
+            x0, y0, x1, y1 = frame.bbox
+            new_x0 = max(left_limit, x0 - expansion_points)
+            new_x1 = min(right_limit, x1 + expansion_points)
+            if new_x0 >= x0 - 0.01 and new_x1 <= x1 + 0.01:
+                continue
+            frame.bbox = (new_x0, y0, new_x1, y1)
+            frame.line_bboxes = [
+                (
+                    max(left_limit, bbox[0] - expansion_points),
+                    bbox[1],
+                    min(right_limit, bbox[2] + expansion_points),
+                    bbox[3],
+                )
+                for bbox in frame.line_bboxes
+            ]
+            expanded_frames += 1
+            expanded_pages.add(page.number)
+    return {
+        "enabled": True,
+        "expansion_points": expansion_points,
+        "min_page_margin": min_page_margin,
+        "expanded_frames": expanded_frames,
+        "expanded_pages": sorted(expanded_pages),
     }
 
 
@@ -1744,6 +1843,7 @@ def run_math_pipeline(args: argparse.Namespace) -> int:
             result.layout,
             render_units,
             translations,
+            dense_overlap_reflow=args.layout_dense_overlap_reflow,
         )
     )
     if overlap_reflow_stats["merged_overlap_clusters"]:
@@ -1751,6 +1851,17 @@ def run_math_pipeline(args: argparse.Namespace) -> int:
             "merged overlapping math layout clusters for render: "
             f"{overlap_reflow_stats['merged_overlap_clusters']} clusters, "
             f"{overlap_reflow_stats['merged_overlap_units']} units"
+        )
+    margin_expansion_stats = _expand_body_frames_into_page_margins(
+        result.layout,
+        args.layout_body_margin_expansion,
+        args.layout_min_page_margin,
+    )
+    if margin_expansion_stats["expanded_frames"]:
+        print(
+            "expanded body render boxes into margins: "
+            f"{margin_expansion_stats['expanded_frames']} frames on "
+            f"{len(margin_expansion_stats['expanded_pages'])} pages"
         )
 
     report_payload: dict[str, Any] = {
@@ -1823,6 +1934,7 @@ def run_math_pipeline(args: argparse.Namespace) -> int:
             "prompt_version": MATH_PROMPT_VERSION,
             "formula_overlay": formula_overlay,
             "overlap_reflow": overlap_reflow_stats,
+            "margin_expansion": margin_expansion_stats,
             "validation_pending": True,
         }
         validation_pdf_path = pdf_path
@@ -1852,6 +1964,7 @@ def run_math_pipeline(args: argparse.Namespace) -> int:
             "prompt_version": MATH_PROMPT_VERSION,
             "formula_overlay": formula_overlay,
             "overlap_reflow": overlap_reflow_stats,
+            "margin_expansion": margin_expansion_stats,
             **output_validation,
         }
         layout_report_path.write_text(
@@ -1967,6 +2080,33 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--layout-min-font-ratio", type=float, default=0.65)
     parser.add_argument("--layout-line-height", type=float, default=1.18)
     parser.add_argument(
+        "--layout-body-margin-expansion",
+        type=float,
+        default=0.0,
+        help=(
+            "Widen body text render boxes horizontally into page margins by this "
+            "many PDF points. Keeps font size unchanged. Default: 0."
+        ),
+    )
+    parser.add_argument(
+        "--layout-min-page-margin",
+        type=float,
+        default=54.0,
+        help=(
+            "Minimum left/right page margin, in PDF points, when body boxes are "
+            "expanded. Default: 54."
+        ),
+    )
+    parser.add_argument(
+        "--layout-dense-overlap-reflow",
+        action="store_true",
+        help=(
+            "Merge body units on pages with repeated heavy extracted-frame "
+            "overlap before rendering. Useful for math PDFs with script-inflated "
+            "body boxes."
+        ),
+    )
+    parser.add_argument(
         "--layout-secondary-min-font-size", type=float, default=5.0
     )
     parser.add_argument(
@@ -2040,6 +2180,10 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise base.PipelineError("--layout-min-font-ratio must be between 0.3 and 1.")
     if not 0.8 <= args.layout_line_height <= 2.0:
         raise base.PipelineError("--layout-line-height must be between 0.8 and 2.")
+    if args.layout_body_margin_expansion < 0:
+        raise base.PipelineError("--layout-body-margin-expansion cannot be negative.")
+    if args.layout_min_page_margin < 0:
+        raise base.PipelineError("--layout-min-page-margin cannot be negative.")
     if args.layout_secondary_min_font_size <= 0:
         raise base.PipelineError(
             "--layout-secondary-min-font-size must be positive."

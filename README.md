@@ -76,6 +76,54 @@ This uses `--layout preserve` by default. Each cross-page paragraph is joined,
 translated once, and flowed through its linked text boxes on the original pages.
 Pictures are never extracted or recompressed.
 
+## Translate A Scanned Book
+
+Use the independent scan-aware pipeline when every visible page is a scanned
+image with an embedded OCR text layer:
+
+```bash
+.venv/bin/python translate_scanned_pdf.py Memoirs.pdf \
+  --out output/memoirs-scanned-zh
+```
+
+Do not reuse an output directory created by `translate_pdf.py`; scan-aware
+caches use a different unit layout and validation protocol.
+
+The scanned-book pipeline:
+
+- Detects full-page scan images without treating every OCR block as a picture caption.
+- Reconstructs complete paragraphs across OCR blocks and page boundaries.
+- Repairs common OCR line-wrap soft hyphens.
+- Limits the number of complete paragraphs sent in one request.
+- Wraps each source paragraph in immutable boundary markers.
+- Rejects and retries responses that merge, split, or shift text between IDs.
+- Uses `fill` rendering by default because the visible English is baked into page pixels.
+
+Inspect extraction and estimated cost without making API calls:
+
+```bash
+.venv/bin/python translate_scanned_pdf.py Memoirs.pdf \
+  --out output/memoirs-scanned-zh \
+  --estimate-only
+```
+
+After a completed translation, recompose from the scan-validated cache without
+API calls:
+
+```bash
+.venv/bin/python translate_scanned_pdf.py Memoirs.pdf \
+  --out output/memoirs-scanned-zh \
+  --render-only
+```
+
+The pipeline writes `book.ocr.raw.md` for the ungrouped OCR text,
+`book.en.md` for reconstructed English paragraphs, `scan_report.json` for
+scan/grouping diagnostics, and the normal translated Markdown, PDF, layout,
+usage, and QA artifacts.
+
+This command consumes an existing OCR layer; it does not OCR a pure image-only
+PDF. Run OCR first if extraction reports very little translatable text.
+
 To use the original Markdown-to-A4 behavior:
 
 ```bash

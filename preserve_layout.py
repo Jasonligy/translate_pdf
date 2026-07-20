@@ -8,6 +8,7 @@ import hashlib
 import html
 import json
 import math
+import os
 import re
 from collections import Counter
 from pathlib import Path
@@ -841,6 +842,131 @@ def resolve_cjk_font(font_path: Path | None) -> Path:
     raise LayoutError(
         "No embeddable Chinese font was found. Pass --layout-font with a CJK TTF, OTF, or TTC file."
     )
+
+
+def pre_subset_layout_font(
+    font_path: Path | None,
+    output_dir: Path,
+    text_values: Iterable[str],
+) -> tuple[Path, dict[str, Any]]:
+    """Build a bounded render font without touching fonts embedded in the source PDF."""
+
+    characters = {
+        char
+        for value in text_values
+        for char in value
+        if not char.isspace() and ord(char) >= 32 and char != "\ufffd"
+    }
+    characters.update(
+        "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+        " .,;:!?()[]{}+-=<>/\\'\""
+    )
+    font_dir = output_dir / "layout" / "fonts"
+    font_dir.mkdir(parents=True, exist_ok=True)
+    temporary_path: Path | None = None
+    font = None
+    source_font = resolve_cjk_font(font_path)
+    font_selection: dict[str, Any] = {"method": "explicit-or-default"}
+    try:
+        from fontTools import subset as font_subset
+        from fontTools.ttLib import TTFont
+
+        if font_path is None:
+            scored_candidates: list[tuple[int, int, Path]] = []
+            for candidate_index, candidate in enumerate(CJK_FONT_CANDIDATES):
+                if not candidate.exists():
+                    continue
+                candidate_font = None
+                try:
+                    font_kwargs = (
+                        {"fontNumber": 0}
+                        if candidate.suffix.lower() in {".ttc", ".otc"}
+                        else {}
+                    )
+                    candidate_font = TTFont(
+                        str(candidate), lazy=True, **font_kwargs
+                    )
+                    candidate_cmap = candidate_font.getBestCmap() or {}
+                    scored_candidates.append(
+                        (
+                            sum(
+                                1
+                                for char in characters
+                                if ord(char) not in candidate_cmap
+                            ),
+                            candidate_index,
+                            candidate,
+                        )
+                    )
+                except Exception:
+                    continue
+                finally:
+                    if candidate_font is not None:
+                        candidate_font.close()
+            if scored_candidates:
+                missing_count, _, source_font = min(scored_candidates)
+                font_selection = {
+                    "method": "best-character-coverage",
+                    "candidate_count": len(scored_candidates),
+                    "missing_character_count": missing_count,
+                }
+
+        options = font_subset.Options()
+        options.layout_features = "*"
+        options.name_IDs = ["*"]
+        options.name_legacy = True
+        options.name_languages = ["*"]
+        options.drop_tables += ["feat", "meta", "morx"]
+        if source_font.suffix.lower() in {".ttc", ".otc"}:
+            options.font_number = 0
+        font = font_subset.load_font(str(source_font), options)
+        cmap = font.getBestCmap() or {}
+        missing_characters = sorted(
+            ord(char) for char in characters if ord(char) not in cmap
+        )
+        suffix = ".otf" if font.sfntVersion == "OTTO" else ".ttf"
+        subset_path = font_dir / f"layout-cjk.subset{suffix}"
+        temporary_path = subset_path.with_name(f".{subset_path.name}.tmp")
+        if temporary_path.exists():
+            temporary_path.unlink()
+        subsetter = font_subset.Subsetter(options=options)
+        subsetter.populate(unicodes={ord(char) for char in characters})
+        subsetter.subset(font)
+        font_subset.save_font(font, str(temporary_path), options)
+        with TTFont(str(temporary_path), lazy=True) as validation_font:
+            if not validation_font.getBestCmap():
+                raise LayoutError("The generated layout font has no Unicode character map.")
+            if "post" not in validation_font:
+                raise LayoutError("The generated layout font has no 'post' table.")
+        os.replace(temporary_path, subset_path)
+    except Exception as exc:
+        if temporary_path is not None and temporary_path.exists():
+            temporary_path.unlink()
+        return source_font, {
+            "enabled": False,
+            "reason": f"{type(exc).__name__}: {exc}",
+            "source_font": str(source_font),
+            "source_size_bytes": source_font.stat().st_size,
+            "requested_character_count": len(characters),
+            "selection": font_selection,
+        }
+    finally:
+        if font is not None:
+            font.close()
+    return subset_path, {
+        "enabled": True,
+        "method": "fonttools-pre-subset",
+        "source_font": str(source_font),
+        "render_font": str(subset_path),
+        "requested_character_count": len(characters),
+        "missing_character_count": len(missing_characters),
+        "missing_characters": [
+            f"U+{codepoint:04X}" for codepoint in missing_characters
+        ],
+        "selection": font_selection,
+        "source_size_bytes": source_font.stat().st_size,
+        "render_size_bytes": subset_path.stat().st_size,
+    }
 
 
 def _fitz_alignment(name: str, role: str = "body") -> int:
@@ -1870,6 +1996,7 @@ def compose_preserved_pdf(
     citation_groups: list[CitationGroup] | None = None,
     citation_translations: dict[str, str] | None = None,
     citation_stats: dict[str, Any] | None = None,
+    subset_fonts: bool = True,
 ) -> dict[str, Any]:
     if complex_background_policy not in {"skip", "fill"}:
         raise LayoutError("complex_background_policy must be 'skip' or 'fill'.")
@@ -2386,7 +2513,7 @@ def compose_preserved_pdf(
             )
 
         _restore_links(document, saved_links)
-        fonts_subset = len(document) <= 100
+        fonts_subset = subset_fonts and len(document) <= 100
         if fonts_subset:
             try:
                 document.subset_fonts(fallback=True)
@@ -2472,6 +2599,9 @@ def compose_preserved_pdf(
             if segment.get("citation_superscript_fallback")
         ),
         "fonts_subset": fonts_subset,
+        "font_subsetting_skipped": (
+            "disabled by caller" if not subset_fonts else None
+        ),
         "font": str(resolved_font),
         "issues": issues,
         "issue_count": len(issues),

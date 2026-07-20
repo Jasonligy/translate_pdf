@@ -48,6 +48,7 @@ from preserve_layout import (
     build_translation_batches,
     compose_preserved_pdf,
     extract_layout,
+    pre_subset_layout_font,
     save_citation_artifacts,
     save_layout_artifacts,
     select_context_after,
@@ -1936,13 +1937,38 @@ def run_preserve_layout(args: argparse.Namespace) -> int:
     print(f"wrote Chinese Markdown: {combined_path}")
     if not args.no_pdf:
         pdf_path = args.pdf_output or (args.out / "book.zh.pdf")
+        render_font, pre_subset_font = pre_subset_layout_font(
+            args.layout_font,
+            args.out,
+            [
+                *translations.values(),
+                *citation_translations.values(),
+                *(
+                    frame.text
+                    for page in layout.pages
+                    for frame in page.frames
+                    if frame.translatable
+                ),
+            ],
+        )
+        if pre_subset_font["enabled"]:
+            print(
+                "prepared layout font subset: "
+                f"{pre_subset_font['render_size_bytes'] / 1_000_000:.2f} MB "
+                f"(source {pre_subset_font['source_size_bytes'] / 1_000_000:.2f} MB)"
+            )
+        else:
+            print(
+                "layout font pre-subsetting unavailable; embedding the source font: "
+                f"{pre_subset_font['reason']}"
+            )
         report = compose_preserved_pdf(
             args.pdf,
             pdf_path,
             layout,
             units,
             translations,
-            font_path=args.layout_font,
+            font_path=render_font,
             min_font_size=args.layout_min_font_size,
             min_font_ratio=args.layout_min_font_ratio,
             line_height=args.layout_line_height,
@@ -1952,6 +1978,15 @@ def run_preserve_layout(args: argparse.Namespace) -> int:
             citation_groups=citation_groups,
             citation_translations=citation_translations,
             citation_stats=citation_stats,
+            subset_fonts=False,
+        )
+        report["font"] = pre_subset_font["source_font"]
+        report["render_font"] = str(render_font)
+        report["pre_subset_font"] = pre_subset_font
+        report["font_subsetting_skipped"] = (
+            "render font was pre-subset before embedding"
+            if pre_subset_font["enabled"]
+            else "source PDF fonts left unchanged after render-font subsetting failed"
         )
         report_path = (
             pdf_path.with_suffix(".layout_report.json")
